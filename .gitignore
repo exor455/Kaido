@@ -1,0 +1,19 @@
+# 作者の PC 用の同期スクリプト
+sync.ps1
+
+# OS・エディタが作る物
+Thumbs.db
+desktop.ini
+.DS_Store
+.vs/
+.vscode/
+.idea/
+*.csproj
+*.sln
+*.user
+
+# 作業の残り
+*.tmp
+*.bak
+*.orig
+*.log

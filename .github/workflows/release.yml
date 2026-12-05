@@ -29,23 +29,24 @@ jobs:
 
       - name: Release zip
         run: |
-          ver=$(jq -r .version "Packages/$PKG/package.json")
+          ver=$(jq -r .version package.json)
           if gh release view "$ver" >/dev/null 2>&1; then
             echo "リリース $ver は既にある。一覧だけ作り直す"
             exit 0
           fi
           zip="$PKG-$ver.zip"
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$ver/$zip"
-          (cd "Packages/$PKG" && zip -qr "$GITHUB_WORKSPACE/$zip" .)
-          sha=$(sha256sum "$zip" | cut -d' ' -f1)
-          jq --arg u "$url" --arg s "$sha" '.url=$u | .zipSHA256=$s' "Packages/$PKG/package.json" > package.json
-          gh release create "$ver" "$zip" package.json --title "$ver" --generate-notes
+          zip -qr "$RUNNER_TEMP/$zip" . -x ".git/*" ".github/*" ".gitignore" ".gitattributes" "docs~/*"
+          sha=$(sha256sum "$RUNNER_TEMP/$zip" | cut -d' ' -f1)
+          jq --arg u "$url" --arg s "$sha" '.url=$u | .zipSHA256=$s' package.json > "$RUNNER_TEMP/package.json"
+          gh release create "$ver" "$RUNNER_TEMP/$zip" "$RUNNER_TEMP/package.json" --title "$ver" --generate-notes
 
       - name: Build listing
         run: |
-          mkdir -p site tmp
+          site="$RUNNER_TEMP/site"; tmp="$RUNNER_TEMP/tmp"; mkdir -p "$site" "$tmp"
+          cp -r "docs~/." "$site/"
           for tag in $(gh release list --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName'); do
-            gh release download "$tag" -p package.json -O "tmp/$tag.json"
+            gh release download "$tag" -p package.json -O "$tmp/$tag.json"
           done
           repo="${GITHUB_REPOSITORY#*/}"
           base="https://${GITHUB_REPOSITORY_OWNER}.github.io/$repo"
@@ -55,13 +56,12 @@ jobs:
             url: $url,
             author: "exor0110",
             packages: (group_by(.name) | map({key: .[0].name, value: {versions: (map({key: .version, value: .}) | from_entries)}}) | from_entries)
-          }' tmp/*.json > site/index.json
-          sed "s|__LISTING_URL__|$base/index.json|g" web/index.html > site/index.html
-          cat site/index.json | jq '.packages | map_values(.versions | keys)'
+          }' "$tmp"/*.json > "$site/index.json"
+          jq '.packages | map_values(.versions | keys)' "$site/index.json"
 
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: site
+          path: ${{ runner.temp }}/site
       - id: deployment
         uses: actions/deploy-pages@v5
