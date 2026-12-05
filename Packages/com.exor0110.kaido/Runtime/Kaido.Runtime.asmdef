@@ -1,0 +1,32 @@
+{
+    "name": "Kaido.Runtime",
+    "rootNamespace": "KaidoTool",
+    "references": [
+        "Unity.Splines",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "VRCSDKBase.dll"
+    ],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "KAIDO_SPLINES"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.vrchat.base",
+            "expression": "",
+            "define": "KAIDO_VRCSDK"
+        },
+        {
+            "name": "com.unity.splines",
+            "expression": "2.0.0",
+            "define": "KAIDO_SPLINES"
+        }
+    ],
+    "noEngineReferences": false
+}

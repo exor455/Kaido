@@ -1,0 +1,28 @@
+{
+    "name": "Kaido.Editor",
+    "rootNamespace": "KaidoTool.Editor",
+    "references": [
+        "Kaido.Runtime",
+        "Unity.Splines",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "KAIDO_SPLINES"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.splines",
+            "expression": "2.0.0",
+            "define": "KAIDO_SPLINES"
+        }
+    ],
+    "noEngineReferences": false
+}

@@ -1,0 +1,23 @@
+{
+  "name": "com.exor0110.kaido",
+  "displayName": "Kaido (街道)",
+  "version": "0.1.0",
+  "unity": "2022.3",
+  "description": "日本の道路を引くエディタ拡張。スプラインから路面・交差点・区画線・標識・信号・沿道を作る。VRChat ワールド向け（Built-in RP）。",
+  "author": {
+    "name": "exor0110",
+    "url": "https://exor0110.booth.pm/"
+  },
+  "license": "MIT",
+  "licensesUrl": "https://opensource.org/licenses/MIT",
+  "changelogUrl": "https://github.com/exor455/Kaido/releases",
+  "documentationUrl": "https://github.com/exor455/Kaido/blob/main/Packages/com.exor0110.kaido/README.md",
+  "dependencies": {
+    "com.unity.splines": "2.7.2"
+  },
+  "vpmDependencies": {},
+  "legacyFolders": {
+    "Assets\\LightRoad": "",
+    "Assets\\Kaido": ""
+  }
+}

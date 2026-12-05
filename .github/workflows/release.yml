@@ -1,0 +1,67 @@
+name: Release
+
+# 手で実行する。package.json の version のリリースがまだ無ければ zip を作ってリリースし、
+# 全部のリリースから VCC 用の一覧（index.json）を作り直して GitHub Pages に出す。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PKG: com.exor0110.kaido
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Release zip
+        run: |
+          ver=$(jq -r .version "Packages/$PKG/package.json")
+          if gh release view "$ver" >/dev/null 2>&1; then
+            echo "リリース $ver は既にある。一覧だけ作り直す"
+            exit 0
+          fi
+          zip="$PKG-$ver.zip"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$ver/$zip"
+          (cd "Packages/$PKG" && zip -qr "$GITHUB_WORKSPACE/$zip" .)
+          sha=$(sha256sum "$zip" | cut -d' ' -f1)
+          jq --arg u "$url" --arg s "$sha" '.url=$u | .zipSHA256=$s' "Packages/$PKG/package.json" > package.json
+          gh release create "$ver" "$zip" package.json --title "$ver" --generate-notes
+
+      - name: Build listing
+        run: |
+          mkdir -p site tmp
+          for tag in $(gh release list --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName'); do
+            gh release download "$tag" -p package.json -O "tmp/$tag.json"
+          done
+          repo="${GITHUB_REPOSITORY#*/}"
+          base="https://${GITHUB_REPOSITORY_OWNER}.github.io/$repo"
+          jq -s --arg url "$base/index.json" '{
+            name: "Kaido (exor0110)",
+            id: "com.exor0110.kaido.listing",
+            url: $url,
+            author: "exor0110",
+            packages: (group_by(.name) | map({key: .[0].name, value: {versions: (map({key: .version, value: .}) | from_entries)}}) | from_entries)
+          }' tmp/*.json > site/index.json
+          sed "s|__LISTING_URL__|$base/index.json|g" web/index.html > site/index.html
+          cat site/index.json | jq '.packages | map_values(.versions | keys)'
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
