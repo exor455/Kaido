@@ -31,6 +31,14 @@ namespace KaidoTool.Editor
             return ok;
         }
 
+        /// <summary>交差点か区間を選ぶ（ラベルをクリックしたのと同じ）。使わない方は -1。</summary>
+        public static void Pick(KaidoNetwork net, int node, int spline)
+        {
+            PickedNet = net; PickedNode = node; PickedSpline = spline; PickSerial++;
+            SceneView.RepaintAll();
+            UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+        }
+
         public static void ClearPick()
         {
             if (PickedNet == null && PickedNode < 0 && PickedSpline < 0) return;

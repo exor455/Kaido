@@ -16,7 +16,7 @@ namespace KaidoTool.Editor
     {
         public static KaidoNetwork Active { get; private set; }
         // Draw = 手で描く、Line = 直線（Draw で Shift）、Over = 立体交差（Draw で Ctrl。横切る道を橋で越える）。MoveKnot / RemoveKnot の間だけ点を出す
-        public enum Mode { Draw, Crosswalk, Line, Side, AddKnot, Split, Erase, Over, MoveKnot, RemoveKnot, Paint }
+        public enum Mode { Draw, Crosswalk, Line, Side, AddKnot, Split, Erase, Over, MoveKnot, RemoveKnot, Paint, Signal }
 
         // 沿道をなぞるモードで次に描く線の設定（Inspector から入れる）
         public static KaidoNetwork.RoadsideType SideType = KaidoNetwork.RoadsideType.Guardrail;
@@ -111,7 +111,7 @@ namespace KaidoTool.Editor
             switch (CurrentMode)
             {
                 case Mode.MoveKnot: case Mode.RemoveKnot:
-                case Mode.Draw: case Mode.Line: case Mode.Over:
+                case Mode.Draw: case Mode.Line: case Mode.Over: case Mode.Signal:
                     return true;
                 default: return false;
             }
@@ -1735,6 +1735,75 @@ namespace KaidoTool.Editor
             return true;
         }
 
+        /// <summary>信号を置ける交差点（枝 3 本以上）のうち world に最も近い物。中心からつながる道の幅より離れていたら -1。</summary>
+        public static int SignalNodeAt(KaidoNetwork net, Vector3 world)
+        {
+            Vector3 local = net.transform.InverseTransformPoint(world);
+            int best = -1; float bd = float.MaxValue;
+            for (int i = 0; i < net.nodes.Count; i++)
+            {
+                var n = net.nodes[i];
+                if (n.arms.Count < 3) continue;
+                float reach = 2f;
+                foreach (var a in n.arms) reach = Mathf.Max(reach, net.SegmentWidth(a.spline));
+                float d = Flat(local, n.position);
+                if (d <= reach && d < bd) { bd = d; best = i; }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// クリックした位置の交差点に信号（固定周期）を置き、その交差点を選ぶ（Inspector の道具の列の下に信号の設定が出る）。
+        /// もう信号がある交差点は選ぶだけ。外すときは出てきた「信号」を「なし」にする（横断歩道を置く道具と同じ）。
+        /// </summary>
+        public static bool AddSignalAt(KaidoNetwork net, Vector3 world)
+        {
+            int i = SignalNodeAt(net, world);
+            if (i < 0) return false;
+            var node = net.nodes[i];
+            if (node.signal == null || node.signal.mode == KaidoNetwork.SignalMode.None)
+            {
+                Record(net, "Add signal");
+                if (node.signal == null) node.signal = new KaidoNetwork.NodeSignal();
+                node.signal.mode = KaidoNetwork.SignalMode.Fixed;
+                Dirty(net);
+                KaidoGenerator.RegenerateChanged(net);
+            }
+            KaidoSceneLabels.Pick(net, i, -1);
+            return true;
+        }
+
+        /// <summary>信号を置く道具: 交差点にカーソルを乗せると輪が出る（置けない所は赤）。クリックで置く。Esc で終了。</summary>
+        static void SignalGUI(KaidoNetwork net, SceneView view, Event e, int id)
+        {
+            bool h = Pick(net, e.mousePosition, out Vector3 w);
+            int ni = h ? SignalNodeAt(net, w) : -1;
+            if (e.type == EventType.Repaint && h)
+            {
+                if (ni >= 0)
+                {
+                    var n = net.nodes[ni];
+                    float r = 2f;
+                    foreach (var a in n.arms) r = Mathf.Max(r, net.SegmentWidth(a.spline) * 0.5f);
+                    Handles.color = new Color(0.2f, 1f, 0.4f, 0.9f);
+                    Handles.DrawWireDisc(net.transform.TransformPoint(n.position) + Vector3.up * 0.3f, Vector3.up, r + 1f, 4f);
+                }
+                else
+                {
+                    Handles.color = new Color(1f, 0.3f, 0.3f, 0.6f);
+                    Handles.DrawWireDisc(w, Vector3.up, 1f);
+                }
+            }
+            if (e.type == EventType.MouseMove) view.Repaint();
+            if (e.GetTypeForControl(id) == EventType.MouseDown && e.button == 0 && !e.alt && ni >= 0)
+            {
+                GUIUtility.hotControl = id;
+                AddSignalAt(net, w);
+                e.Use();
+            }
+            if (e.GetTypeForControl(id) == EventType.MouseUp && GUIUtility.hotControl == id) { GUIUtility.hotControl = 0; e.Use(); }
+        }
+
         /// <summary>
         /// 区間を world の位置で 2 本に分ける（枝 2 本のつなぎ目ができる）。分けたあとは区間ごとに幅・車線数などを変えられる。
         /// 端に近すぎる（2m 未満）・道路から外れている・平行な区間（親に従う）なら false。
@@ -2067,6 +2136,7 @@ namespace KaidoTool.Editor
                 return;
             }
 
+            if (CurrentMode == Mode.Signal) { SignalGUI(net, view, e, id); return; }
             if (CurrentMode == Mode.AddKnot) { AddKnotGUI(net, view, e, id); return; }
             if (CurrentMode == Mode.Split) { SplitGUI(net, view, e, id); return; }
             if (CurrentMode == Mode.Erase) { EraseGUI(net, view, e, id); return; }

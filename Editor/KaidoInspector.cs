@@ -110,9 +110,9 @@ namespace KaidoTool.Editor
 
         // ---- 道具 ----
 
-        enum ToolTab { Draw, Line, Side, Crosswalk, AddKnot, EditPoints, Split, Erase, Over, RemoveKnot, Paint, EraseWhole }   // 数は EditorPrefs に保存するので末尾に足す（EditPoints = 点を動かす、EraseWhole = 区間ごと消す）
+        enum ToolTab { Draw, Line, Side, Crosswalk, AddKnot, EditPoints, Split, Erase, Over, RemoveKnot, Paint, EraseWhole, Signal }   // 数は EditorPrefs に保存するので末尾に足す（EditPoints = 点を動かす、EraseWhole = 区間ごと消す）
         const string ToolKey = "Kaido.ui.tool";
-        static ToolTab Tab { get => (ToolTab)Mathf.Clamp(EditorPrefs.GetInt(ToolKey, 0), 0, (int)ToolTab.EraseWhole); set => EditorPrefs.SetInt(ToolKey, (int)value); }
+        static ToolTab Tab { get => (ToolTab)Mathf.Clamp(EditorPrefs.GetInt(ToolKey, 0), 0, (int)ToolTab.Signal); set => EditorPrefs.SetInt(ToolKey, (int)value); }
 
         static KaidoStroke.Mode? ModeOf(ToolTab t)
         {
@@ -123,6 +123,7 @@ namespace KaidoTool.Editor
                 case ToolTab.Side: return KaidoStroke.Mode.Side;
                 case ToolTab.Paint: return KaidoStroke.Mode.Paint;
                 case ToolTab.Crosswalk: return KaidoStroke.Mode.Crosswalk;
+                case ToolTab.Signal: return KaidoStroke.Mode.Signal;
                 case ToolTab.AddKnot: return KaidoStroke.Mode.AddKnot;
                 case ToolTab.Split: return KaidoStroke.Mode.Split;
                 case ToolTab.Erase: case ToolTab.EraseWhole: return KaidoStroke.Mode.Erase;
@@ -141,6 +142,7 @@ namespace KaidoTool.Editor
                 case KaidoStroke.Mode.Line: return ToolTab.Line;
                 case KaidoStroke.Mode.Over: return ToolTab.Over;
                 case KaidoStroke.Mode.Crosswalk: return ToolTab.Crosswalk;
+                case KaidoStroke.Mode.Signal: return ToolTab.Signal;
                 case KaidoStroke.Mode.Side: return ToolTab.Side;
                 case KaidoStroke.Mode.Paint: return ToolTab.Paint;
                 case KaidoStroke.Mode.AddKnot: return ToolTab.AddKnot;
@@ -159,7 +161,7 @@ namespace KaidoTool.Editor
             {
                 case 1: return KaidoFeatures.ShowDetails ? new[] { ToolTab.AddKnot, ToolTab.EditPoints, ToolTab.RemoveKnot, ToolTab.Split } : new[] { ToolTab.AddKnot, ToolTab.EditPoints, ToolTab.RemoveKnot };   // 分けるは詳細を表示のときだけ
                 case 2: return new[] { ToolTab.Erase, ToolTab.EraseWhole };
-                default: return new[] { ToolTab.Line, ToolTab.Over, ToolTab.Crosswalk };
+                default: return new[] { ToolTab.Line, ToolTab.Over, ToolTab.Crosswalk, ToolTab.Signal };
             }
         }
         static int TopOf(ToolTab t) => t == ToolTab.Paint ? 1 : t == ToolTab.Side ? 2 : 0;
@@ -211,6 +213,7 @@ namespace KaidoTool.Editor
                     case ToolTab.Line: return L10n.C("t.line", "Line");
                     case ToolTab.Over: return L10n.C("t.over", "Overpass");
                     case ToolTab.Crosswalk: return L10n.C("t.crosswalk", "Crosswalk");
+                    case ToolTab.Signal: return L10n.C("t.signal", "Signal");
                     case ToolTab.Split: return L10n.C("t.split", "Split");
                     case ToolTab.AddKnot: return L10n.C("t.addKnot", "Add point");
                     case ToolTab.EditPoints: return L10n.C("t.editPoints", "Move points");
@@ -759,16 +762,19 @@ namespace KaidoTool.Editor
         }
 
         /// <summary>交差点 1 つの中身。一覧の折りたたみと、シーンのラベルで選んだ交差点の欄が同じものを描く。</summary>
-        bool DrawNodeBody(KaidoNetwork net, int ni)
+        bool DrawNodeBody(KaidoNetwork net, int ni, bool quick = false)
         {
             var node = net.nodes[ni];
             bool changed = false;
             {
                 EditorGUI.indentLevel++;
+                // 信号はいちばん上（交差点でまず探す物）
+                if (node.arms.Count >= 3 && DrawSignal(net, node)) changed = true;
 
                 // 隅切り半径: 交差点ごとの値が無ければ全体の値を見せる（変えたらこの交差点の値になる）
+                // quick（道具の列の下の枠）では出さない: 隅切り半径・マテリアルの直接指定・交差点の中の線
                 float crNow = node.cornerRadius >= 0f ? node.cornerRadius : net.cornerRadius;
-                float cr = Mathf.Max(0f, EditorGUILayout.FloatField(L10n.C("nodeCornerRadius", "Corner radius (m)"), crNow));
+                float cr = quick ? crNow : Mathf.Max(0f, EditorGUILayout.FloatField(L10n.C("nodeCornerRadius", "Corner radius (m)"), crNow));
                 if (!Mathf.Approximately(cr, crNow))
                 {
                     Undo.RecordObject(net, "Edit intersection");
@@ -776,7 +782,7 @@ namespace KaidoTool.Editor
                     EditorUtility.SetDirty(net);
                     changed = true;
                 }
-                var nmat = (Material)EditorGUILayout.ObjectField(L10n.C("nodeMaterial", "Material"), node.material, typeof(Material), false);
+                var nmat = quick ? node.material : (Material)EditorGUILayout.ObjectField(L10n.C("nodeMaterial", "Material"), node.material, typeof(Material), false);
                 if (nmat != node.material) { Undo.RecordObject(net, "Edit intersection"); node.material = nmat; EditorUtility.SetDirty(net); changed = true; }
                 var pm = node.material;
                 if (PresetPopup(L10n.C("materialPreset", "Material Preset"), ref pm, true)) { Undo.RecordObject(net, "Edit intersection"); node.material = pm; EditorUtility.SetDirty(net); changed = true; }
@@ -795,14 +801,13 @@ namespace KaidoTool.Editor
                         EditorGUI.indentLevel--;
                     }
                 }
-                else if (arms >= 3)
+                else if (arms >= 3 && !quick)
                 {
                     int through = 0;
                     foreach (var arm in node.arms) if (arm.kind == KaidoNetwork.ArmKind.Through) through++;
                     if (through >= 2 && NodeToggle(net, L10n.C("nodeCenterLineThrough", "Continue through-road center line"), ref node.centerLineThrough)) changed = true;
                     if (NodeToggle(net, L10n.C("nodeTurnGuides", "Right-turn guide lines inside the junction"), ref node.turnGuides)) changed = true;
                 }
-                if (arms >= 3 && DrawSignal(net, node)) changed = true;
 
                 for (int ai = 0; ai < arms; ai++)
                 {
@@ -950,7 +955,7 @@ namespace KaidoTool.Editor
                 {
                     // DrawNodeBody は target を直接編集するので、前後でシリアライズ状態を合わせる
                     serializedObject.ApplyModifiedProperties();
-                    changed = DrawNodeBody(net, n);
+                    changed = DrawNodeBody(net, n, true);
                     serializedObject.Update();
                 }
                 else
