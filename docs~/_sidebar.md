@@ -4,7 +4,7 @@
 - Inspector の上から順
   - [全体の並び](inspector.md)
   - [道具（道路・路面・沿道）](tools.md)
-  - [区間](segments.md)
+  - [道路](segments.md)
   - [テレイン](terrain.md)
   - [交差点](intersections.md)
   - [沿道](roadside.md)

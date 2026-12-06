@@ -40,7 +40,7 @@ namespace KaidoTool.Editor
                     case Kind.MarkBuried: what = ja ? "区画線が路面に潜る" : "Markings buried"; break;
                     case Kind.SignInRoad: what = ja ? "車道の中の標識" : "Sign in the roadway"; break;
                     case Kind.UnderTerrain: what = ja ? "テレインに潜る" : "Under terrain"; break;
-                    case Kind.Overlap: what = ja ? "区間が重なっている（同じ所に 2 本）" : "Segments overlap"; break;
+                    case Kind.Overlap: what = ja ? "道路が重なっている（同じ所に 2 本）" : "Segments overlap"; break;
                     case Kind.WalkHole: what = ja ? "歩道・沿道の穴（裏返り・抜け）" : "Hole in sidewalk/roadside (flipped or missing)"; break;
                     case Kind.SideOnRoad: what = ja ? "沿道が車道に乗っている（歩道・柵が車道の上）" : "Roadside on the roadway"; break;
                     case Kind.InnerCollapse: what = ja ? "内側の縁がつぶれている（曲がりが道幅に対して急すぎる）" : "Inner edge collapsed (curve too tight for the width)"; break;
@@ -74,9 +74,9 @@ namespace KaidoTool.Editor
                     case Kind.SignLevel: what = ja ? "標識・灯器の高さが路面に合わない" : "Sign or signal head at the wrong height above the road"; break;
                     case Kind.RoadOffLine: what = ja ? "路面が点の線を通らない" : "Road surface off the spline"; break;
                     case Kind.StandAway: what = ja ? "立てる物が道路の高さ・そばに無い" : "Standing object away from its road"; break;
-                    case Kind.NodeLoose: what = ja ? "交差点と区間の端がつながっていない" : "Intersection not joined to segment ends"; break;
+                    case Kind.NodeLoose: what = ja ? "交差点と道路の端がつながっていない" : "Intersection not joined to segment ends"; break;
                     case Kind.NodeDup: what = ja ? "同じ所に交差点が 2 つ" : "Two intersections at one place"; break;
-                    case Kind.EndLoose: what = ja ? "区間の端が交差点無しで道に接する" : "Segment end touches a road without an intersection"; break;
+                    case Kind.EndLoose: what = ja ? "道路の端が交差点無しで別の道に接する" : "Segment end touches a road without an intersection"; break;
                     case Kind.KnotClose: what = ja ? "点が近すぎる" : "Knots too close"; break;
                     case Kind.Leak: what = ja ? "作り直すたびに増える物がある" : "Objects grow with each regeneration"; break;
                     case Kind.SaveLoad: what = ja ? "保存して読み込むと形が変わる" : "Save and load changes the shape"; break;

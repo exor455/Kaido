@@ -1002,7 +1002,7 @@ namespace KaidoTool.Editor
                 GUILayout.Space(EditorGUI.indentLevel * 15f);
                 if (GUILayout.Button(L10n.Japanese ? "真ん中に橋を足す" : "Add bridge in the middle"))
                 { Undo.RecordObject(net, "Add bridge"); KaidoGradeSep.AddBridge(seg, 0.4f, 0.6f); EditorUtility.SetDirty(net); segChanged = true; }
-                if (GUILayout.Button(L10n.Japanese ? "区間全体を橋に" : "Whole segment"))
+                if (GUILayout.Button(L10n.Japanese ? "道路全体を橋に" : "Whole segment"))
                 { Undo.RecordObject(net, "Add bridge"); KaidoGradeSep.AddBridge(seg, 0f, 1f); EditorUtility.SetDirty(net); segChanged = true; }
             }
             EditorGUI.indentLevel--;
@@ -1175,7 +1175,7 @@ namespace KaidoTool.Editor
                 {
                     var spAt = sp.FindPropertyRelative("laneChangeAt");
                     bool linear = spAt.intValue == (int)KaidoNetwork.LaneChangeAt.Linear;
-                    var names = L10n.Japanese ? new[] { "終わり寄せ", "始め寄せ", "真ん中", "距離で決める", "区間全体（以前の形）" } : new[] { "Toward the end", "Toward the start", "Middle", "By distance", "Whole segment (old)" };
+                    var names = L10n.Japanese ? new[] { "終わり寄せ", "始め寄せ", "真ん中", "距離で決める", "道路全体（以前の形）" } : new[] { "Toward the end", "Toward the start", "Middle", "By distance", "Whole segment (old)" };
                     if (!linear) System.Array.Resize(ref names, 4);
                     int at = EditorGUILayout.Popup(L10n.C("seg.laneChangeAt", "Lane change at"), spAt.intValue, names);
                     if (at != spAt.intValue) spAt.intValue = at;

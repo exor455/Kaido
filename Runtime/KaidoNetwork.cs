@@ -158,9 +158,9 @@ namespace KaidoTool
             public List<Arm> arms = new List<Arm>();
             [Tooltip("負なら既定値")]
             public float cornerRadius = -1f;
-            [Tooltip("空なら本線は区間の、脇道パッチは脇道の区間のマテリアル")]
+            [Tooltip("空なら本線は道路の、脇道パッチは脇道の道路のマテリアル")]
             public Material material;
-            [Tooltip("枝が 2 本の継ぎ目に横断歩道を置く（区間途中の横断歩道）")]
+            [Tooltip("枝が 2 本の継ぎ目に横断歩道を置く（道路の途中の横断歩道）")]
             public bool crosswalk;
             public bool stopLines = true;             // 継ぎ目の横断歩道の両側の停止線
             public bool diamond = true;               // 継ぎ目の横断歩道の ◇
@@ -221,7 +221,7 @@ namespace KaidoTool
             [Min(0f)] public float speedSignOffset = 3f;
             [Min(1f)] public float speedTextLength = 4f;
             [Min(0.3f)] public float speedTextWidth = 1.2f;
-            [Tooltip("長い区間では路面の数字をこの間隔で繰り返す (m)。0 なら繰り返さない")]
+            [Tooltip("長い道路では路面の数字をこの間隔で繰り返す (m)。0 なら繰り返さない")]
             [Min(0f)] public float speedTextInterval = 150f;
             [Tooltip("警戒標識を急カーブ・急勾配の手前この距離に置く (m)")]
             [Min(5f)] public float warningSignDistance = 30f;
@@ -247,7 +247,7 @@ namespace KaidoTool
             public MarkingSettings markings = new MarkingSettings();
             [Tooltip("一方通行（Forward = 始点→終点の向きだけ）。交差点の一方通行・進入禁止の標識と区画線が自動で合う")]
             public OneWay oneWay = OneWay.None;
-            [Tooltip("平行な区間: 親の区間のスプラインからこの距離だけ横にずらした形になる（-1 で従属なし）")]
+            [Tooltip("平行な道路: 親の道路のスプラインからこの距離だけ横にずらした形になる（-1 で従属なし）")]
             public int parallelOf = -1;
             [Tooltip("親の中心線からの横位置 (m)。正で親の進行方向の右")]
             public float parallelOffset = 0f;
@@ -255,7 +255,7 @@ namespace KaidoTool
             public int speed = 0;
             [Tooltip("直線ツールの角を丸める最小半径 (m)。-1 で自動（道幅の半分＋歩道などの幅＋1m）。0 で丸めない（角のまま）")]
             public float minRadius = -1f;
-            [Tooltip("橋の範囲（区間の長さに対する割合 x..y）。欄干・桁・橋脚を作り、テレインを合わせる範囲から外す")]
+            [Tooltip("橋の範囲（道路の長さに対する割合 x..y）。欄干・桁・橋脚を作り、テレインを合わせる範囲から外す")]
             public List<Vector2> bridges = new List<Vector2>();
         }
 

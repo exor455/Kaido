@@ -1,7 +1,7 @@
 {
   "name": "com.exor0110.kaido",
   "displayName": "Kaido (街道)",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "unity": "2022.3",
   "description": "日本の道路を引くエディタ拡張。スプラインから路面・交差点・区画線・標識・信号・沿道を作る。VRChat ワールド向け（Built-in RP）。",
   "author": {
