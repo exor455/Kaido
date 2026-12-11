@@ -15,7 +15,7 @@ namespace KaidoTool.Editor
     {
         public const float Clearance = 6f;   // 下の路面から上の路面まで（桁の厚みを含む）
         const float MaxGrade = 0.06f;
-        const float BridgeAbove = 1.5f;      // 地面よりこれ以上高い所を橋にする
+        public const float BridgeAbove = 1.5f;      // 地面よりこれ以上高い所を橋にする（橋から続く道も、地面からこれ未満になる所まで橋）
 
         /// <summary>坂を通す道のりの 1 区間。sStart はつなぎ目（join）での道のりの座標、dir は離れるほど増える(+1)か減る(-1)か。</summary>
         class Piece { public int spline; public bool joinAtEnd; public float sStart; public int dir; public float len; }

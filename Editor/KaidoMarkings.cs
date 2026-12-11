@@ -425,7 +425,6 @@ namespace KaidoTool.Editor
                 if (L0.zw >= 0.3f || L1.zw >= 0.3f)
                 {
                     // 中央の導流帯: 幅 0.3m 以上の所は外形の実線と斜線、細くなりきった先は中央線
-                    float ZW(float fr) => Mathf.Lerp(L0.zw, L1.zw, fr);
                     float za = from, zc = to;
                     if (L0.zw < 0.3f) za = Mathf.Max(from, DistAtFrac(strip, (0.3f - L0.zw) / Mathf.Max(1e-4f, L1.zw - L0.zw)));
                     if (L1.zw < 0.3f) zc = Mathf.Min(to, DistAtFrac(strip, (L0.zw - 0.3f) / Mathf.Max(1e-4f, L0.zw - L1.zw)));
@@ -644,9 +643,12 @@ namespace KaidoTool.Editor
             if (!explicitList && !grow && (nDest < 2 || !(e.exitL || e.exitS || e.exitR))) return;
             foreach (float back in new[] { 5f, 25f })
             {
-                float tip = limit - toward * back;
+                // 置いてある記号（止まれ・◇・先の矢印）と重ならない、決めた位置にいちばん近い所
+                float tip = FreeTip(limit - toward * back, 5f, toward, limit, otherLimit);
+                if (float.IsNaN(tip)) continue;
                 float tail = tip - toward * 5f;
                 if ((toward > 0 ? tail <= otherLimit : tail >= otherLimit)) break;
+                Claim(tip, tail, toward);
                 List<float> centers;
                 if (layoutMode)
                 {
@@ -724,9 +726,88 @@ namespace KaidoTool.Editor
         public static void EndLayout() { layoutMode = false; fixedBand = false; }
         static bool fixedBand;
 
+        /// <summary>
+        /// 路面の記号（止まれ・横断者注意・◇・矢印・速度の数字）が、車の進む向き（toward）ごとに占める帯の距離の範囲。区間ごとに AddStrip が空にする。
+        /// 距離の決まっている記号（止まれ・横断者注意・◇）を先に置き、矢印・速度の数字は、置いてある記号と SymbolGap 以上離れる、決めた位置にいちばん近い所へずらす
+        /// （停止線と横断歩道が近いと、停止線から 25m の矢印と横断歩道から 30m の ◇ が同じ所に来る）。
+        /// </summary>
+        static readonly List<(float lo, float hi, int toward)> symbols = new List<(float lo, float hi, int toward)>();
+        /// <summary>路面の記号どうしの間 (m)、矢印・数字を決めた位置から動かしてよい距離 (m)。</summary>
+        public const float SymbolGap = 1f, SymbolShift = 12f;
+
+        /// <summary>toward に進む車の車線に、帯の距離 a..b の記号を置いた。</summary>
+        internal static void Claim(float a, float b, int toward) => symbols.Add((Mathf.Min(a, b), Mathf.Max(a, b), toward));
+
+        /// <summary>
+        /// 近すぎる道と縁を切り合った区間で、帯の距離 d の所のこの区間の取り分（中間の線）の横位置の範囲（x = 左, y = 右。切っていない側は ±∞）。
+        /// 区間の標示を作る間だけ入れる（無ければ null）。文字・矢印・◇・横断歩道・停止線は取り分の中にだけ置く（相手の道の上に重ねない）
+        /// </summary>
+        public static System.Func<float, Vector2> Share;
+        const float ShareTol = 0.05f;
+
+        /// <summary>帯の距離 d0..d1 の間でいちばん狭い取り分の横の範囲。</summary>
+        internal static Vector2 ShareSpan(float d0, float d1)
+        {
+            var res = new Vector2(float.NegativeInfinity, float.PositiveInfinity);
+            if (Share == null) return res;
+            int n = Mathf.Max(1, Mathf.CeilToInt(Mathf.Abs(d1 - d0)));
+            for (int k = 0; k <= n; k++) { Vector2 s = Share(Mathf.Lerp(d0, d1, k / (float)n)); res.x = Mathf.Max(res.x, s.x); res.y = Mathf.Min(res.y, s.y); }
+            return res;
+        }
+
+        /// <summary>横位置 lo..hi（実際の位置）が、帯の距離 d0..d1 の間ずっと取り分の中か。</summary>
+        internal static bool InShare(float d0, float d1, float lo, float hi)
+        {
+            if (Share == null) return true;
+            Vector2 s = ShareSpan(d0, d1);
+            return lo >= s.x - ShareTol && hi <= s.y + ShareTol;
+        }
+
+        /// <summary>toward に進む車の車線の、帯の距離 a..b に、置いてある記号（SymbolGap 以内）があるか。</summary>
+        internal static bool Taken(float a, float b, int toward)
+        {
+            float lo = Mathf.Min(a, b), hi = Mathf.Max(a, b);
+            foreach (var q in symbols) if (q.toward == toward && lo < q.hi + SymbolGap && hi > q.lo - SymbolGap) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// 長さ len の記号の先（進む向きの側の端）を tip0 のいちばん近くで、置いてある記号と SymbolGap 以上離れる所へ。
+        /// 先は near（交差点の側）を越えず、根元は far を越えない。動かすのは SymbolShift まで。置けなければ NaN。
+        /// </summary>
+        internal static float FreeTip(float tip0, float len, int toward, float near, float far)
+        {
+            // 進む向きの座標 u = toward * 距離。記号は u の [t - len, t]
+            float t0 = toward * tip0, uNear = toward * near, uFar = toward * far;
+            bool Ok(float t)
+            {
+                if (t > uNear + 1e-3f || t - len < uFar - 1e-3f || Mathf.Abs(t - t0) > SymbolShift) return false;
+                foreach (var q in symbols)
+                {
+                    if (q.toward != toward) continue;
+                    float p0 = Mathf.Min(toward * q.lo, toward * q.hi), p1 = Mathf.Max(toward * q.lo, toward * q.hi);
+                    if (t - len < p1 + SymbolGap - 1e-4f && t > p0 - SymbolGap + 1e-4f) return false;
+                }
+                return true;
+            }
+            if (Ok(t0)) return tip0;
+            var cands = new List<float>();
+            foreach (var q in symbols)
+            {
+                if (q.toward != toward) continue;
+                float p0 = Mathf.Min(toward * q.lo, toward * q.hi), p1 = Mathf.Max(toward * q.lo, toward * q.hi);
+                cands.Add(p0 - SymbolGap); cands.Add(p1 + SymbolGap + len);
+            }
+            cands.Add(uNear); cands.Add(uFar + len);
+            cands.Sort((a, c) => Mathf.Abs(a - t0).CompareTo(Mathf.Abs(c - t0)));
+            foreach (float t in cands) if (Ok(t)) return toward * t;
+            return float.NaN;
+        }
+
         static void AddStripInner(Builder b, List<Sample> strip, KaidoNetwork.MarkingSettings m, KaidoNetwork.IntersectionSettings x,
             float width, EndMarks start, EndMarks end, int oneWay)
         {
+            symbols.Clear();
             // 一方通行: 車が向かってこない端には停止線・止まれ・◇・横断者注意を描かない（横断歩道は歩行者用なので残す）
             if (oneWay > 0) { start.stopLine = start.stopText = start.diamond = start.warningText = false; }
             if (oneWay < 0) { end.stopLine = end.stopText = end.diamond = end.warningText = false; }
@@ -989,6 +1070,7 @@ namespace KaidoTool.Editor
             float far = edge - toward * gap;             // 進行方向側の端
             float lo = Mathf.Min(near, far), hi = Mathf.Max(near, far);
             if (lo < strip[0].distance || hi > strip[strip.Count - 1].distance) return;
+            Claim(lo, hi, toward);
             // 近い端から遠い端まで、路面の分割点ごとに折って置く（坂の頂上で文字が路面に潜らない）。V は近 0 → 遠 1
             var ds = new List<float> { near };
             foreach (var smp in strip)
@@ -1002,6 +1084,13 @@ namespace KaidoTool.Editor
             var prev = new int[nc + 1]; var cur = new int[nc + 1]; var cross = new int[nc + 1];
             foreach (float lat in layoutMode ? LaneCentersAt(strip, edge, toward) : LaneCenters(m, half, toward))   // 並びが変わる区間はその端の並び
             {
+                // 近すぎる道と縁を切り合った所で、文字が取り分（中間の線）の外へ出る車線には書かない
+                if (Share != null)
+                {
+                    bool fits = true;
+                    foreach (float d in ds) { float ml0 = Map(strip, d, lat); if (!InShare(d, d, ml0 - hw, ml0 + hw)) { fits = false; break; } }
+                    if (!fits) continue;
+                }
                 bool first = true; float dPrev = 0f;
                 foreach (float d in ds)
                 {
@@ -1262,8 +1351,11 @@ namespace KaidoTool.Editor
                 if (dist <= 0f) continue;
                 float c = edge + dir * (dist - x.diamondLength * 0.5f);
                 if (c - x.diamondLength * 0.5f <= limitStart || c + x.diamondLength * 0.5f >= limitEnd) continue;
+                Claim(c - x.diamondLength * 0.5f, c + x.diamondLength * 0.5f, -dir);
                 foreach (float lat in layoutMode ? LaneCentersAt(strip, c, -dir) : lanes)
                 {
+                    float ml = Map(strip, c, lat), dl = x.diamondLength * 0.5f, dw = x.diamondWidth * 0.5f;
+                    if (!InShare(c - dl, c + dl, ml - dw, ml + dw)) continue;   // 取り分の外へ出る車線には置かない
                     Diamond(b, strip, c, lat, half, lift, x);
                 }
             }
@@ -1357,6 +1449,14 @@ namespace KaidoTool.Editor
             KaidoMeshBuilder.Interpolate(strip, center, out var pos, out var fwd, out var right, out var up);
             Vector3 c = pos + up * lift;
             latA = Map(strip, center, latA); latB = Map(strip, center, latB);
+            if (Share != null)
+            {
+                // 取り分（近すぎる道との中間の線）までに切る
+                Vector2 sh = ShareSpan(center - w * 0.5f, center + w * 0.5f);
+                float lo = Mathf.Max(Mathf.Min(latA, latB), sh.x), hi = Mathf.Min(Mathf.Max(latA, latB), sh.y);
+                if (hi - lo < 0.1f) return;
+                if (latA <= latB) { latA = lo; latB = hi; } else { latA = hi; latB = lo; }
+            }
             b.Quad(c + right * latA - fwd * (w * 0.5f), c + right * latA + fwd * (w * 0.5f),
                    c + right * latB + fwd * (w * 0.5f), c + right * latB - fwd * (w * 0.5f), up, 0);
         }
@@ -1410,7 +1510,8 @@ namespace KaidoTool.Editor
             float total = count * period - x.crosswalkStripeGap;
             float lat0 = -total * 0.5f + x.crosswalkStripeWidth * 0.5f;
             float hw = x.crosswalkStripeWidth * 0.5f;
-            // 縞は自分の帯の上だけに置く
+            // 縞は自分の帯の上だけに置く。近すぎる道と縁を切り合った所では取り分（中間の線）までに切る（相手の横断歩道と重ねない）
+            Vector2 share = ShareSpan(from, to);
             int steps = 1;   // 縞は前後に分けない（分けると点ごとの横の向きの違いで潜る所が出る。坂の継ぎ目は両側が半分ずつ描くので浮かない）
             for (int s = 0; s < steps; s++)
             {
@@ -1420,8 +1521,10 @@ namespace KaidoTool.Editor
                 for (int i = 0; i < count; i++)
                 {
                     float lat = lat0 + i * period;
-                    Vector3 a = p0 + r0 * (lat - hw) + u0 * lift, bb = p1 + r1 * (lat - hw) + u1 * lift;
-                    Vector3 c = p1 + r1 * (lat + hw) + u1 * lift, d = p0 + r0 * (lat + hw) + u0 * lift;
+                    float la = Mathf.Max(lat - hw, share.x), lb = Mathf.Min(lat + hw, share.y);
+                    if (lb - la < 0.1f) continue;
+                    Vector3 a = p0 + r0 * la + u0 * lift, bb = p1 + r1 * la + u1 * lift;
+                    Vector3 c = p1 + r1 * lb + u1 * lift, d = p0 + r0 * lb + u0 * lift;
                     b.Quad(a, bb, c, d, u0, 0);
                 }
             }

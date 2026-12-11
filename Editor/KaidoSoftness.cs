@@ -74,7 +74,24 @@ namespace KaidoTool.Editor
             if (knots != null) Invalidate(sp);
         }
 
-        /// <summary>Splines の長さの覚え（キャッシュ）を捨てる（点を直接書いた後・Undo の後）。</summary>
-        public static void Invalidate(Spline sp) => setDirty.Invoke(sp, null);
+        // Splines がシーンビューに描く線（黄色い線）の覚え。点を通知なしで書くと古い形のまま残り、線が道とカーソルの点から外れて見えるので、一緒に捨てる
+        static readonly System.Collections.IDictionary drawCache = FindDrawCache();
+        static System.Collections.IDictionary FindDrawCache()
+        {
+            try
+            {
+                System.Type t = null;
+                foreach (var a in System.AppDomain.CurrentDomain.GetAssemblies()) { t = a.GetType("UnityEditor.Splines.SplineCacheUtility"); if (t != null) break; }
+                return t?.GetField("s_SplineCacheTable", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null) as System.Collections.IDictionary;
+            }
+            catch (System.Exception) { return null; }
+        }
+
+        /// <summary>Splines の長さと、シーンビューに描く線の覚え（キャッシュ）を捨てる（点を直接書いた後・Undo の後）。</summary>
+        public static void Invalidate(Spline sp)
+        {
+            setDirty.Invoke(sp, null);
+            if (drawCache != null && drawCache.Contains(sp)) drawCache.Remove(sp);
+        }
     }
 }

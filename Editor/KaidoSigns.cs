@@ -133,8 +133,8 @@ namespace KaidoTool.Editor
                         float along = stopEdge + 0.5f;
                         if (along <= len * 0.9f)
                         {
-                            Vector3 pos = Shoulder(net, a, along, +1f);
-                            Place(KaidoDecals.StopSignPrefab(), "StopSign", pos, a.dir, a.dir);
+                            Vector3 pos = Shoulder(net, a, along, +1f, out Vector3 dir);
+                            Place(KaidoDecals.StopSignPrefab(), "StopSign", pos, dir, dir);
                         }
                     }
                     bool leaving = net.SegmentOneWay(a.arm.spline) == KaidoNetwork.OneWay.None || !approaching;
@@ -144,8 +144,8 @@ namespace KaidoTool.Editor
                         float along = a.markTrim + x.speedSignOffset;
                         if (along <= len * 0.9f)
                         {
-                            Vector3 pos = Shoulder(net, a, along, -1f);
-                            Place(KaidoDecals.SpeedSignPrefab(KaidoSpeed.Resolve(net, a.arm.spline)), "SpeedSign", pos, -a.dir, a.dir);
+                            Vector3 pos = Shoulder(net, a, along, -1f, out Vector3 dir);
+                            Place(KaidoDecals.SpeedSignPrefab(KaidoSpeed.Resolve(net, a.arm.spline)), "SpeedSign", pos, -dir, dir);
                         }
                     }
                     // 横断歩道の標識: 横断歩道の外の縁（停止線の側）から少し外の両脇（渡る人の通り道に立てない）。入ってくる車（左の路肩）と出ていく車（反対側の路肩）の両方に向ける
@@ -157,13 +157,13 @@ namespace KaidoTool.Editor
                             bool twoWay = net.SegmentOneWay(a.arm.spline) == KaidoNetwork.OneWay.None;
                             if (twoWay || approaching)
                             {
-                                Vector3 pos = Shoulder(net, a, along, +1f);
-                                Place(KaidoDecals.CrosswalkSignPrefab(), "CrosswalkSign", pos, a.dir, a.dir);
+                                Vector3 pos = Shoulder(net, a, along, +1f, out Vector3 dir);
+                                Place(KaidoDecals.CrosswalkSignPrefab(), "CrosswalkSign", pos, dir, dir);
                             }
                             if (twoWay || !approaching)
                             {
-                                Vector3 pos = Shoulder(net, a, along, -1f);
-                                Place(KaidoDecals.CrosswalkSignPrefab(), "CrosswalkSign", pos, -a.dir, a.dir);
+                                Vector3 pos = Shoulder(net, a, along, -1f, out Vector3 dir);
+                                Place(KaidoDecals.CrosswalkSignPrefab(), "CrosswalkSign", pos, -dir, dir);
                             }
                         }
                     }
@@ -175,8 +175,8 @@ namespace KaidoTool.Editor
                         float along = stopEdge + 0.5f + (a.arm.stop && a.arm.stopSign ? 1.5f : 0f);
                         if (along <= len * 0.9f)
                         {
-                            Vector3 pos = Shoulder(net, a, along, +1f);
-                            Place(KaidoDecals.SlowSignPrefab(), "SlowSign", pos, a.dir, a.dir);
+                            Vector3 pos = Shoulder(net, a, along, +1f, out Vector3 dir);
+                            Place(KaidoDecals.SlowSignPrefab(), "SlowSign", pos, dir, dir);
                         }
                     }
                     if (a.arm.oneWay && a.arm.oneWaySign)
@@ -185,7 +185,7 @@ namespace KaidoTool.Editor
                         float along = a.markTrim + 1f;
                         if (along <= len * 0.9f)
                         {
-                            Vector3 pos = Shoulder(net, a, along, -1f);
+                            Vector3 pos = Shoulder(net, a, along, -1f, out Vector3 dir);
                             Place(a.arm.oneWayOut ? KaidoDecals.OneWaySignPrefab() : KaidoDecals.NoEntrySignPrefab(),
                                 a.arm.oneWayOut ? "OneWay" : "NoEntry", pos, -a.dir, a.dir);
                         }
@@ -346,15 +346,20 @@ namespace KaidoTool.Editor
         /// 枝 a の、交差点から along 進んだ所の路肩（side: +1 で入ってくる車の左）。そこがほかの道の車道にかかる
         /// （浅い角度で合流する枝など）ときは、交差点から離れる方へ 1.5m ずつずらして車道の外に立てる（15m まで）。
         /// </summary>
-        static Vector3 Shoulder(KaidoNetwork net, KaidoNodes.Approach a, float along, float side)
+        static Vector3 Shoulder(KaidoNetwork net, KaidoNodes.Approach a, float along, float side) => Shoulder(net, a, along, side, out _);
+
+        /// <summary>dir: 立てた所の中心線の向き（交差点から外へ、水平）。板はこの向きで車に向ける（曲がる枝では、枝の向き a.dir と違う）。</summary>
+        static Vector3 Shoulder(KaidoNetwork net, KaidoNodes.Approach a, float along, float side, out Vector3 dir)
         {
             float len = net.splineContainer.Splines[a.arm.spline].GetLength();
-            Vector3 first = ShoulderAt(net, a, along, side);
+            Vector3 first = ShoulderAt(net, a, along, side, out Vector3 firstDir);
+            dir = firstDir;
             for (float extra = 0f; extra <= 15f && along + extra < len * 0.95f; extra += 1.5f)
             {
-                Vector3 p = extra == 0f ? first : ShoulderAt(net, a, along + extra, side);
+                Vector3 p = extra == 0f ? first : ShoulderAt(net, a, along + extra, side, out dir);
                 if (!OnOtherRoad(net, a.arm.spline, p)) return p;
             }
+            dir = firstDir;
             return first;
         }
 
@@ -372,7 +377,7 @@ namespace KaidoTool.Editor
             return false;
         }
 
-        static Vector3 ShoulderAt(KaidoNetwork net, KaidoNodes.Approach a, float along, float side)
+        static Vector3 ShoulderAt(KaidoNetwork net, KaidoNodes.Approach a, float along, float side, out Vector3 dir)
         {
             var spline = net.splineContainer.Splines[a.arm.spline];
             float len = spline.GetLength();
@@ -381,6 +386,7 @@ namespace KaidoTool.Editor
             spline.Evaluate(t, out var p, out var tan, out _);
             Vector3 f = (Vector3)tan; if (a.arm.end) f = -f; f.y = 0f;
             Vector3 r = f.sqrMagnitude > 1e-8f ? Vector3.Cross(Vector3.up, f.normalized) : a.right;
+            dir = f.sqrMagnitude > 1e-8f ? f.normalized : a.dir;
             // 上下線の対の片側: 相手（分離帯・反対車線）の側には立てず、外側の路肩へ
             if (a.partner != null)
             {

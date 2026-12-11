@@ -59,9 +59,11 @@ namespace KaidoTool.Editor
             public float slopeWidth;         // 法面の最大幅 (m)。0 なら法面なし
             public float reach;              // 肩の外で地形を変える帯の幅（falloff 以上。法面の終わり＋falloff。BandReach）
             public Daylight day;             // 法面の終わる所（線に沿って決める。BandReach）。null なら法面なし
+            public float[] capEnd, capCorr;  // open の端の先（道に沿って外へ）の法面の終わりと、そこで動かす量（Daylight と同じ意味）。[0] = 始点、[1] = 終点
             public bool removeTrees, removeDetails, paintSplat;
             public int splatLayer;
             public bool cutOnly;             // 橋の上: 路面より上に出たテレインを削るだけ（盛らない。谷や下の道路はそのまま）
+            public bool openStart, openEnd;  // 端が合わせ方の違う範囲（橋・「テレインを合わせない」）との境: 四角く切り、その先は道に沿って元の地形へなだらかに戻す（丸い端で隣の範囲へ食い込まない）
         }
 
         /// <summary>
@@ -88,28 +90,99 @@ namespace KaidoTool.Editor
             }
         }
 
+        /// <summary>区間 spline の距離 d が「テレインを合わせない」を塗った範囲（roadPaints の NoTerrain）の中か。</summary>
+        public static bool NoFit(KaidoNetwork net, int spline, float d, float len)
+        {
+            if (net.roadPaints == null) return false;
+            foreach (var p in net.roadPaints)
+                if (p != null && p.target == KaidoNetwork.PaintTarget.NoTerrain && p.spline == spline && d >= Mathf.Min(p.from, p.to) * len && d <= Mathf.Max(p.from, p.to) * len) return true;
+            return false;
+        }
+
         /// <summary>
-        /// 折れ線を、橋の上（範囲の端から 3m 内側）とそれ以外に分ける。境の点は両方に入れて続ける。
-        /// 橋の上は cutOnly（地面の高さの橋で床版がテレインに埋まらないように削るだけ）。
+        /// 折れ線を、合わせる所（kind 0）・橋の上（1、削るだけ）・「テレインを合わせない」範囲（2、何もしない）に分ける。
+        /// 境は距離で求めた点を両方に入れて続け、境で切れた端は open にする（橋も範囲の端までが橋。地面に付くまで橋にしてあるので端を盛らない）。
         /// </summary>
-        static List<(List<Vector3> pts, bool bridge)> BridgeRuns(KaidoNetwork net, int spline, List<KaidoMeshBuilder.Sample> strip, int from, int to, float lat)
+        const float JoinTol = 0.3f;
+
+        static List<(List<Vector3> pts, int kind, bool openStart, bool openEnd)> FitRuns(KaidoNetwork net, int spline, List<KaidoMeshBuilder.Sample> strip, int from, int to, float lat)
         {
             float len = net.splineContainer.Splines[spline].GetLength();
-            var runs = new List<(List<Vector3> pts, bool bridge)>();
-            for (int k = from; k <= to; k++)
+            int KindAt(float d) => NoFit(net, spline, d, len) ? 2 : KaidoGradeSep.OnBridge(net, spline, d, len, 0f) ? 1 : 0;
+            var runs = new List<(List<Vector3> pts, int kind, bool openStart, bool openEnd)>();
+            // 見る点: 路面の行と、範囲（「テレインを合わせない」・橋）の中ほど（行の間に収まる短い範囲も拾う）
+            var items = new List<(float d, Vector3 p)>();
+            for (int k = from; k <= to; k++) items.Add((strip[k].distance, strip[k].pos + strip[k].right * lat));
+            float d0 = strip[from].distance, d1 = strip[to].distance;
+            var mids = new List<float>();
+            if (net.roadPaints != null) foreach (var rp in net.roadPaints) if (rp != null && rp.target == KaidoNetwork.PaintTarget.NoTerrain && rp.spline == spline) mids.Add((rp.from + rp.to) * 0.5f * len);
+            var sg = net.Segment(spline); if (sg != null && sg.bridges != null) foreach (var br0 in sg.bridges) mids.Add((br0.x + br0.y) * 0.5f * len);
+            foreach (float md in mids)
+                if (md > d0 && md < d1) { KaidoMeshBuilder.Interpolate(strip, md, out var mp, out _, out var mr, out _); items.Add((md, mp + mr * lat)); }
+            items.Sort((x, y) => x.d.CompareTo(y.d));
+            int prev = -1; float pd = 0f;
+            foreach (var s in items)
             {
-                var s = strip[k];
-                bool b = KaidoGradeSep.OnBridge(net, spline, s.distance, len, -3f);
-                Vector3 p = s.pos + s.right * lat;
-                if (runs.Count == 0 || runs[runs.Count - 1].bridge != b)
+                int kind = KindAt(s.d);
+                if (prev < 0) runs.Add((new List<Vector3>(), kind, false, false));
+                else if (kind != prev)
                 {
-                    var r = (pts: new List<Vector3>(), bridge: b);
-                    if (runs.Count > 0) r.pts.Add(runs[runs.Count - 1].pts[runs[runs.Count - 1].pts.Count - 1]);
-                    runs.Add(r);
+                    // 境（前の種類が続く最後の距離）を二分で探し、その点で前の折れ線を閉じて次を始める
+                    float lo = pd, hi = s.d;
+                    for (int it = 0; it < 16; it++) { float m = (lo + hi) * 0.5f; if (KindAt(m) == prev) lo = m; else hi = m; }
+                    float bd = (lo + hi) * 0.5f;
+                    KaidoMeshBuilder.Interpolate(strip, bd, out var bp, out _, out var br, out _);
+                    Vector3 b = bp + br * lat;
+                    // 境が点のすぐそば（JoinTol 内）なら、その点を境の点に置き換える（長さ 0 に近い線は向きが決まらず、端の先の法面が外れる）
+                    var last = runs[runs.Count - 1];
+                    if (bd - pd < JoinTol && last.pts.Count > 1) last.pts[last.pts.Count - 1] = b; else last.pts.Add(b);
+                    last.openEnd = true; runs[runs.Count - 1] = last;
+                    runs.Add((new List<Vector3> { b }, kind, true, false));
+                    if (s.d - bd < JoinTol) { prev = kind; pd = s.d; continue; }
                 }
-                runs[runs.Count - 1].pts.Add(p);
+                runs[runs.Count - 1].pts.Add(s.p);
+                prev = kind; pd = s.d;
             }
             return runs;
+        }
+
+        /// <summary>「テレインを合わせない」を塗った範囲の路面（ワールドの中心の折れ線と半幅）。テレイン合わせ（路面の上限）と検査（路面の潜り）が外す。</summary>
+        public static List<(List<Vector3> pts, float half)> NoFitZones(KaidoNetwork net)
+        {
+            var res = new List<(List<Vector3> pts, float half)>();
+            if (net == null || net.roadPaints == null || net.splineContainer == null) return res;
+            var container = net.splineContainer;
+            foreach (var p in net.roadPaints)
+            {
+                if (p == null || p.target != KaidoNetwork.PaintTarget.NoTerrain || p.spline < 0 || p.spline >= container.Splines.Count) continue;
+                var sp = container.Splines[p.spline];
+                float len = sp.GetLength();
+                var strip = KaidoMeshBuilder.SampleSpline(sp, net.transform.localToWorldMatrix, net.minSegmentLength, net.maxSegmentLength, net.angleThreshold, 0f, 0f, net.SegmentMinRadius(p.spline), null, KaidoMeshBuilder.FlattenHalf(net, p.spline));
+                if (strip == null || strip.Count < 2) continue;
+                float a = Mathf.Min(p.from, p.to) * len, b = Mathf.Max(p.from, p.to) * len;
+                var pts = new List<Vector3>();
+                KaidoMeshBuilder.Interpolate(strip, a, out var pa, out _, out _, out _); pts.Add(pa);
+                foreach (var q in strip) if (q.distance > a && q.distance < b) pts.Add(q.pos);
+                KaidoMeshBuilder.Interpolate(strip, b, out var pb, out _, out _, out _); pts.Add(pb);
+                res.Add((pts, net.SegmentMaxWidth(p.spline) * 0.5f + KaidoTurnLanes.MaxExtra(net, p.spline) + KaidoBusBays.MaxWidth(net, p.spline)));
+            }
+            return res;
+        }
+
+        /// <summary>点 w が範囲 zones の路面の上か下か（範囲の両端の間で、水平に半幅の内、高さの差 3m 未満）。</summary>
+        public static bool InNoFit(List<(List<Vector3> pts, float half)> zones, Vector3 w)
+        {
+            var q = new Vector2(w.x, w.z);
+            foreach (var (pts, half) in zones)
+                for (int k = 0; k + 1 < pts.Count; k++)
+                {
+                    Vector2 a = new Vector2(pts[k].x, pts[k].z), ab = new Vector2(pts[k + 1].x, pts[k + 1].z) - a;
+                    float raw = ab.sqrMagnitude > 1e-8f ? Vector2.Dot(q - a, ab) / ab.sqrMagnitude : 0f;
+                    if ((k == 0 && raw < 0f) || (k + 2 == pts.Count && raw > 1f)) continue;   // 範囲の端の先は外
+                    float t = Mathf.Clamp01(raw);
+                    if ((a + ab * t - q).magnitude <= half && Mathf.Abs(Mathf.Lerp(pts[k].y, pts[k + 1].y, t) - w.y) < 3f) return true;
+                }
+            return false;
         }
 
         public static string BackupPath(Scene scene) => KaidoGenerator.AssetPath(scene, BackupName);
@@ -145,7 +218,13 @@ namespace KaidoTool.Editor
             var roof = new List<Roof>();
             foreach (var net in nets)
             {
+                int roof0 = roof.Count;
                 AddRoof(net, roof);
+                // 「テレインを合わせない」範囲の路面は上限にもしない（削りも盛りもしない）
+                var zones = NoFitZones(net);
+                if (zones.Count > 0)
+                    for (int r = roof.Count - 1; r >= roof0; r--)
+                        if (InNoFit(zones, (roof[r].a + roof[r].b + roof[r].c) / 3f)) roof.RemoveAt(r);
                 var geoms = KaidoGenerator.ComputeNodes(net, out var infos);
                 var container = net.splineContainer;
                 for (int i = 0; i < container.Splines.Count; i++)
@@ -155,13 +234,14 @@ namespace KaidoTool.Editor
                     var strip = KaidoMeshBuilder.SampleSpline(container.Splines[i], net.transform.localToWorldMatrix,
                         net.minSegmentLength, net.maxSegmentLength, net.angleThreshold, infos[i].startTrim, infos[i].endTrim, net.SegmentMinRadius(i), null, KaidoMeshBuilder.FlattenHalf(net, i));
                     if (strip == null) continue;
-                    // 橋の上（範囲の端から 3m 内側）は路面より上のテレインを削るだけ（盛らない）。橋の前後で折れ線を分ける
-                    foreach (var (pts, bridge) in BridgeRuns(net, i, strip, 0, strip.Count - 1, 0f))
+                    // 橋の上は路面より上のテレインを削るだけ（盛らない）、「テレインを合わせない」範囲は何もしない。境で折れ線を分ける
+                    foreach (var (pts, kind, os, oe) in FitRuns(net, i, strip, 0, strip.Count - 1, 0f))
                     {
-                        if (pts.Count < 2) continue;
+                        if (pts.Count < 2 || kind == 2) continue;
+                        bool bridge = kind == 1;
                         lines.Add(new Line
                         {
-                            pts = pts, half = net.SegmentMaxWidth(i) * 0.5f + KaidoTurnLanes.MaxExtra(net, i) + KaidoBusBays.MaxWidth(net, i), shoulder = net.terrainShoulder, falloff = net.terrainFalloff, slope = net.terrainSlope, slopeWidth = net.terrainSlopeWidth, heightOffset = net.terrainHeightOffset,
+                            pts = pts, openStart = os, openEnd = oe, half = net.SegmentMaxWidth(i) * 0.5f + KaidoTurnLanes.MaxExtra(net, i) + KaidoBusBays.MaxWidth(net, i), shoulder = net.terrainShoulder, falloff = net.terrainFalloff, slope = net.terrainSlope, slopeWidth = net.terrainSlopeWidth, heightOffset = net.terrainHeightOffset,
                             removeTrees = !bridge && net.removeTrees, removeDetails = !bridge && net.removeDetails, paintSplat = !bridge && net.paintSplat, splatLayer = net.splatLayerIndex, cutOnly = bridge,
                         });
                     }
@@ -171,6 +251,17 @@ namespace KaidoTool.Editor
                 foreach (var patch in g.patches)
                 {
                     if (patch.polygon.Count < 3) continue;
+                    // 合わせ方はつながる道の端と同じ: 1 本でも合わせる道なら合わせる。全部が橋なら削るだけ、全部が「テレインを合わせない」なら何もしない
+                    int nodeKind = 2;
+                    foreach (var ap in g.approaches)
+                    {
+                        int sa = ap.arm.spline; if (sa < 0 || sa >= net.splineContainer.Splines.Count) continue;
+                        float la = net.splineContainer.Splines[sa].GetLength(), da = ap.arm.end ? la : 0f;
+                        int ka = NoFit(net, sa, da, la) ? 2 : KaidoGradeSep.OnBridge(net, sa, da, la, 0f) ? 1 : 0;
+                        nodeKind = Mathf.Min(nodeKind, ka);
+                    }
+                    if (g.approaches.Count > 0 && nodeKind == 2) continue;
+                    bool nodeBridge = g.approaches.Count > 0 && nodeKind == 1;
                     // 交差点の角の歩道: つながる区間の歩道の幅だけパッチの周りも路面の高さにする
                     float walk = 0f;
                     foreach (var ap in g.approaches)
@@ -188,7 +279,7 @@ namespace KaidoTool.Editor
                     {
                         pts = ring, polygon = poly, polygonCenter = net.transform.TransformPoint(patch.center), polygonY = net.transform.TransformPoint(patch.center).y, half = walk, faceY = faceY,
                         shoulder = net.terrainShoulder, falloff = net.terrainFalloff, slope = net.terrainSlope, slopeWidth = net.terrainSlopeWidth, heightOffset = net.terrainHeightOffset,
-                        removeTrees = net.removeTrees, removeDetails = net.removeDetails,
+                        removeTrees = !nodeBridge && net.removeTrees, removeDetails = !nodeBridge && net.removeDetails, cutOnly = nodeBridge,
                     });
                 }
             }
@@ -215,7 +306,7 @@ namespace KaidoTool.Editor
                 // 道路の縁 (half) から外縁 (half + SideReach) までの帯。中心と半幅に直す
                 float inner = half, outer = half + SideReach(net, r);
                 float lat = (r.left ? -1f : 1f) * (inner + outer) * 0.5f;
-                // 橋の上は路面と同じく削るだけ（範囲の端から 3m 内側で折れ線を分ける）
+                // 橋の上・「テレインを合わせない」範囲は路面と同じ（削るだけ・何もしない）
                 int k0 = -1, k1 = -1;
                 for (int k = 0; k < strip.Count; k++)
                 {
@@ -226,12 +317,13 @@ namespace KaidoTool.Editor
                     k1 = k;
                 }
                 if (k0 < 0) continue;
-                foreach (var (pts, bridge) in BridgeRuns(net, spline, strip, k0, k1, lat))
+                foreach (var (pts, kind, os, oe) in FitRuns(net, spline, strip, k0, k1, lat))
                 {
-                    if (pts.Count < 2) continue;
+                    if (pts.Count < 2 || kind == 2) continue;
+                    bool bridge = kind == 1;
                     lines.Add(new Line
                     {
-                        pts = pts, half = (outer - inner) * 0.5f, shoulder = net.terrainShoulder, falloff = net.terrainFalloff, slope = net.terrainSlope, slopeWidth = net.terrainSlopeWidth, heightOffset = net.terrainHeightOffset,
+                        pts = pts, openStart = os, openEnd = oe, half = (outer - inner) * 0.5f, shoulder = net.terrainShoulder, falloff = net.terrainFalloff, slope = net.terrainSlope, slopeWidth = net.terrainSlopeWidth, heightOffset = net.terrainHeightOffset,
                         removeTrees = !bridge && net.removeTrees, removeDetails = !bridge && net.removeDetails, cutOnly = bridge,
                     });
                 }
@@ -454,6 +546,18 @@ namespace KaidoTool.Editor
                 var d = terrain.terrainData; var o = terrain.transform.position;
                 if (world.x < o.x || world.x > o.x + d.size.x || world.z < o.z || world.z > o.z + d.size.z) continue;
                 return terrain.SampleHeight(world) + o.y;
+            }
+            return float.NaN;
+        }
+
+        /// <summary>world の真下のテレインの底の高さ（テレインはこれより下へ掘れない）。テレインが無ければ NaN。</summary>
+        internal static float TerrainFloorY(Vector3 world)
+        {
+            foreach (var terrain in Terrain.activeTerrains)
+            {
+                var d = terrain.terrainData; var o = terrain.transform.position;
+                if (world.x < o.x || world.x > o.x + d.size.x || world.z < o.z || world.z > o.z + d.size.z) continue;
+                return o.y;
             }
             return float.NaN;
         }
@@ -860,6 +964,9 @@ namespace KaidoTool.Editor
         /// <summary>肩の外で地形を変える帯の幅: なだらかにつなぐ幅と、法面が元の地形に届く幅の広い方。</summary>
         static float Band(Line l) => Mathf.Max(l.falloff, l.reach);
 
+        /// <summary>法面の端で残った差 corr を 0 へ戻す幅: falloff 以上で、なめらかなつなぎの最も急な所（平均の 1.5 倍）が法面の勾配を超えない幅（残った差が大きくても崖にしない）。</summary>
+        static float Fall(Line l, float corr) => Mathf.Max(l.falloff, 1.5f * Mathf.Abs(corr) / Mathf.Max(0.05f, l.slope));
+
         const int DaySmooth = 3;   // 法面の終わりを滑らかにする前後の点の数
 
         /// <summary>
@@ -936,7 +1043,7 @@ namespace KaidoTool.Editor
                     day.end[k * 2 + side] = sum / c;
                 }
             }
-            float need = 0f;
+            float need = 0f, reach = 0f;
             for (int k = 0; k < n; k++)
                 for (int side = 0; side < 2; side++)
                 {
@@ -946,9 +1053,36 @@ namespace KaidoTool.Editor
                     if (float.IsNaN(diff)) continue;
                     float bv = diff * Blend(e, 0f, l.falloff), lim = l.slope * e;
                     day.corr[k * 2 + side] = (l.cutOnly ? Mathf.Min(bv, lim) : Mathf.Clamp(bv, -lim, lim)) - bv;
+                    reach = Mathf.Max(reach, e + Fall(l, day.corr[k * 2 + side]));
                 }
+            // open の端の先（道に沿って外へ）も同じ決まりで測る（横の表は横へ測った物なので使わない）
+            l.capEnd = new float[2]; l.capCorr = new float[2];
+            for (int end2 = 0; end2 < 2; end2++)
+            {
+                if (!(end2 == 0 ? l.openStart : l.openEnd) || pts.Count < 2) continue;
+                Vector3 p0 = end2 == 0 ? pts[0] : pts[pts.Count - 1], p1 = end2 == 0 ? pts[1] : pts[pts.Count - 2];
+                Vector3 dir = p0 - p1; dir.y = 0f;
+                if (dir.sqrMagnitude < 1e-8f) continue;
+                dir.Normalize();
+                float flatA = l.shoulder + diag;   // 端からの肩（Apply の flatW）
+                float CapDiff(float e) { float ty = TerrainY(p0 + dir * (flatA + e)); return float.IsNaN(ty) ? float.NaN : ty - p0.y; }
+                float ce = W;
+                for (float e = 0f; e < W; e += step)
+                {
+                    float diff = CapDiff(e);
+                    if (float.IsNaN(diff)) continue;
+                    if ((l.cutOnly ? diff : Mathf.Abs(diff)) <= l.slope * e + 0.01f) { ce = e; break; }
+                }
+                l.capEnd[end2] = ce;
+                need = Mathf.Max(need, ce);
+                float cd = CapDiff(ce);
+                if (float.IsNaN(cd)) continue;
+                float cbv = cd * Blend(ce, 0f, l.falloff), clim = l.slope * ce;
+                l.capCorr[end2] = (l.cutOnly ? Mathf.Min(cbv, clim) : Mathf.Clamp(cbv, -clim, clim)) - cbv;
+                reach = Mathf.Max(reach, ce + Fall(l, l.capCorr[end2]));
+            }
             l.day = day;
-            return need + l.falloff;
+            return Mathf.Max(need + l.falloff, reach);
         }
 
         /// <summary>
@@ -962,14 +1096,24 @@ namespace KaidoTool.Editor
             var dir = new Vector2(b.x - a.x, b.z - a.z);
             if (dir.sqrMagnitude < 1e-8f) return v;
             var P = Vector2.Lerp(new Vector2(a.x, a.z), new Vector2(b.x, b.z), segT);
+            float end, corr;
+            // open の端の先は、道に沿って外へ測った法面（capEnd）
+            int cap = -1;
+            if (l.capEnd != null)
+            {
+                if (seg == 0 && segT <= 0f && l.openStart && Vector2.Dot(c - P, dir) < 0f) cap = 0;
+                else if (seg + 2 == l.pts.Count && segT >= 1f && l.openEnd && Vector2.Dot(c - P, dir) > 0f) cap = 1;
+            }
             int side = Vector2.Dot(c - P, new Vector2(dir.y, -dir.x)) >= 0f ? 1 : 0;
-            l.day.At(Mathf.Lerp(l.day.cum[seg], l.day.cum[seg + 1], segT), side, out float end, out float corr);
+            l.day.At(Mathf.Lerp(l.day.cum[seg], l.day.cum[seg + 1], segT), side, out end, out corr);
+            // 端の先は、その側の横の法面と、道に沿って外へ測った法面の広い方（端の行の横の法面から続くので、斜面を横切る道でも境で段にならない）
+            if (cap >= 0 && l.capEnd[cap] > end) { end = l.capEnd[cap]; corr = l.capCorr[cap]; }
             if (e <= end)
             {
                 float lim = l.slope * e / sizeY;
                 return l.cutOnly ? Mathf.Min(v, tgt + lim) : Mathf.Clamp(v, tgt - lim, tgt + lim);
             }
-            return v + corr / sizeY * (1f - Blend(e, end, l.falloff));
+            return v + corr / sizeY * (1f - Blend(e, end, Fall(l, corr)));
         }
 
         /// <summary>
@@ -1005,6 +1149,9 @@ namespace KaidoTool.Editor
                 if (l.cutOnly != cut) continue;   // 橋の上の線（削るだけ）は別に描く
                 float radius = MaxReach(l, extra);
                 var line = l.pts;
+                // open の端の先（端の線分の向きで端を越えた側）は端の線分だけが受け持つ（ほかの線分の丸い端を境の先へはみ出させない）
+                Vector2 s0 = new Vector2(line[0].x, line[0].z), d0 = line.Count > 1 ? new Vector2(line[1].x, line[1].z) - s0 : Vector2.zero;
+                Vector2 e0 = new Vector2(line[line.Count - 1].x, line[line.Count - 1].z), d1 = line.Count > 1 ? e0 - new Vector2(line[line.Count - 2].x, line[line.Count - 2].z) : Vector2.zero;
                 for (int s = 0; s < line.Count - 1; s++)
                 {
                     Vector3 a = line[s], b = line[s + 1];
@@ -1019,9 +1166,18 @@ namespace KaidoTool.Editor
                     for (int x = sx0; x <= sx1; x++)
                     {
                         var p = new Vector2(origin.x + (x + half) * cellX, origin.z + (y + half) * cellY);
-                        float t = Mathf.Clamp01(Vector2.Dot(p - pa, ab) / abLen2);
+                        float raw = Vector2.Dot(p - pa, ab) / abLen2, t = Mathf.Clamp01(raw);
+                        // 切るのは線分の丸い端だけ（線分の真横は、折り返して境の向こうへ戻ってきた道でもその線分の受け持ち）
+                        if ((raw < 0f || raw > 1f) && ((s != 0 && l.openStart && Vector2.Dot(p - s0, d0) < 0f) || (s != line.Count - 2 && l.openEnd && Vector2.Dot(p - e0, d1) > 0f))) continue;
                         float d = Vector2.Distance(p, pa + ab * t);
                         float e = Mathf.Max(0f, d - l.half);
+                        // 境で切れた端（open）の先は四角く: 縁からの距離は「横に縁を越えた分」と「端を越えた分」の合わせ
+                        if ((raw < 0f && s == 0 && l.openStart) || (raw > 1f && s == line.Count - 2 && l.openEnd))
+                        {
+                            float abLen = Mathf.Sqrt(abLen2), over = (raw < 0f ? -raw : raw - 1f) * abLen;
+                            float side = Mathf.Max(0f, Mathf.Abs(ab.x * (p.y - pa.y) - ab.y * (p.x - pa.x)) / abLen - l.half);
+                            e = Mathf.Sqrt(side * side + over * over);
+                        }
                         int i = f.Index(x, y);
                         // 路面の内側は縁距離が全区間で 0 になるので、同じ線の中では実距離が最も近い区間（真下の路面）を選ぶ。
                         // 別の線の面が重なる所（近い道路・交差点の手前の帯どうし）は低い方: 地形はどの路面の上にも出ない
@@ -1062,7 +1218,7 @@ namespace KaidoTool.Editor
             for (int li = 0; li < lines.Count; li++)
             {
                 var l = lines[li];
-                if (l.polygon == null || cut) continue;
+                if (l.polygon == null || l.cutOnly != cut) continue;   // 橋の上の交差点の面は、削るだけの方で
                 // 多角形を囲む範囲の格子だけ（外の格子は InsidePolygon が偽なので答えは同じ）
                 float pminX = float.MaxValue, pminZ = float.MaxValue, pmaxX = float.MinValue, pmaxZ = float.MinValue;
                 foreach (var q in l.polygon) { pminX = Mathf.Min(pminX, q.x); pmaxX = Mathf.Max(pmaxX, q.x); pminZ = Mathf.Min(pminZ, q.z); pmaxZ = Mathf.Max(pmaxZ, q.z); }
@@ -1100,6 +1256,39 @@ namespace KaidoTool.Editor
         }
 
         /// <summary>0=平坦 … 1=影響なし の重み（smoothstep）。</summary>
+        /// <summary>
+        /// 合わせて変えた所の崖を均す: 変えたセル（idx）のうち fixedCell でない物で、隣との差が lim（45°、正規化した高さ）を超え、しかも元（before）より急になった所を、
+        /// 超えた分だけ寄せる（相手も動かせるなら半分ずつ）。法面の終わり・近い道の帯の切り替わり・折り返す道の脚の間など、どこでできた段でも同じ決まりで均す。
+        /// 路面・肩・橋の下（削るだけ）と、変えていないセルは動かさない。
+        /// </summary>
+        static void SmoothCliffs(float[,] h, float[,] before, List<int> idx, int w, int hgt, System.Func<int, bool> fixedCell, float lim)
+        {
+            var mov = new bool[w * hgt];
+            foreach (int i in idx) mov[i] = !fixedCell(i);
+            for (int it = 0; it < 256; it++)
+            {
+                bool any = false;
+                for (int q = 0; q < idx.Count; q++)
+                {
+                    int i = idx[(it & 1) == 0 ? q : idx.Count - 1 - q];   // 行きと帰りを交互に（段が両方向へ早く行き渡る）
+                    if (!mov[i]) continue;
+                    int y = i / w, x = i % w;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int nx = x + (k == 0 ? 1 : k == 1 ? -1 : 0), ny = y + (k == 2 ? 1 : k == 3 ? -1 : 0);
+                        if (nx < 0 || ny < 0 || nx >= w || ny >= hgt) continue;
+                        float d = h[y, x] - h[ny, nx], ex = Mathf.Abs(d) - Mathf.Max(lim, Mathf.Abs(before[y, x] - before[ny, nx]));
+                        if (ex <= 1e-6f) continue;
+                        float sgn = Mathf.Sign(d);
+                        if (mov[ny * w + nx]) { h[y, x] -= sgn * ex * 0.5f; h[ny, nx] += sgn * ex * 0.5f; }
+                        else h[y, x] -= sgn * ex;
+                        any = true;
+                    }
+                }
+                if (!any) break;
+            }
+        }
+
         static float Blend(float e, float flat, float falloff)
         {
             if (e <= flat) return 0f;
@@ -1368,6 +1557,7 @@ namespace KaidoTool.Editor
                         idx.Add(i); val.Add(orig);
                         heights[y, x] = nv;
                     }
+                    SmoothCliffs(heights, hBefore, idx, hf.w, hf.h, i => (touched[i] && flat[i]) || (cap != null && !float.IsInfinity(cap[i])) || (cf != null && cf.line[i] >= 0), Mathf.Min(cellX, cellZ) / size.y);
                     e.hx = hf.x0; e.hy = hf.y0; e.hw = hf.w; e.hh = hf.h;
                     e.hIdx = idx.ToArray(); e.hVal = val.ToArray();
                     data.SetHeights(hf.x0, hf.y0, heights);

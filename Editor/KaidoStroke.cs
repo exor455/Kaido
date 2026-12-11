@@ -42,7 +42,7 @@ namespace KaidoTool.Editor
         public static bool SideErase;          // 消しゴム: なぞった範囲から外す
         public static bool SideEraseAll;       //   種類を問わず全部外す（OFF なら上の種類だけ）
         // 路面をなぞるモードの設定（EditorPrefs に保存）
-        public static KaidoNetwork.PaintTarget PaintTarget { get => (KaidoNetwork.PaintTarget)Mathf.Clamp(EditorPrefs.GetInt("Kaido.ui.paint.target", 0), 0, (int)KaidoNetwork.PaintTarget.Bridge); set => EditorPrefs.SetInt("Kaido.ui.paint.target", (int)value); }
+        public static KaidoNetwork.PaintTarget PaintTarget { get => (KaidoNetwork.PaintTarget)Mathf.Clamp(EditorPrefs.GetInt("Kaido.ui.paint.target", 0), 0, (int)KaidoNetwork.PaintTarget.NoTerrain); set => EditorPrefs.SetInt("Kaido.ui.paint.target", (int)value); }
         public static int PaintKind { get => EditorPrefs.GetInt("Kaido.ui.paint.kind", 3); set => EditorPrefs.SetInt("Kaido.ui.paint.kind", value); }
         public static float PaintSpacing { get => Mathf.Max(1f, EditorPrefs.GetFloat("Kaido.ui.paint.spacing", 3f)); set => EditorPrefs.SetFloat("Kaido.ui.paint.spacing", Mathf.Max(1f, value)); }
         public static bool PaintErase { get => EditorPrefs.GetBool("Kaido.ui.paint.erase", false); set => EditorPrefs.SetBool("Kaido.ui.paint.erase", value); }
@@ -69,10 +69,13 @@ namespace KaidoTool.Editor
         static bool extending;        // 既存の道の端から延ばしている（ブラシの沿道は付けない）
         static float extendFrom;      // 延ばす前の長さ（沿道の線・路面の塗り・橋の範囲を元の所に残す）
         static List<Vector3> strokeOld;  // 延ばし始め: 元の道の点（描き終わりに道をテレインに沿わせるとき、動かさない）
+        /// <summary>延ばす前の端の点（ローカル。延ばしていなければ null）。橋の端から延ばしたら、延ばした所も地面に付くまで橋にする。</summary>
+        static Vector3? strokeOldEnd;
         static List<Vector3> retrace;  // 延ばし始め: 元の道の中心線（1m おき、延ばす端が先頭）。元の道を離れるまで、その上を通る点は足さない
         static int strokeGroup = -1;  // 1 本のストロークを 1 つの Undo にまとめる
         static readonly List<Vector3> raw = new List<Vector3>();
         static bool strokeStraight;   // この 1 本は直線（直線の道具、または Shift を押して描き始めた）
+        static bool boxing; static Vector2 boxA, boxB;   // 点を動かす: Shift を押して点の無い所から引いている囲み（シーンビューの GUI 座標）
         static Vector3 lineEnd;       // 直線: 今の終わりの位置（ワールド）
 
         static KaidoStroke()
@@ -400,7 +403,7 @@ namespace KaidoTool.Editor
             if (node != null) RemoveNodePoint(net, node);
             else if (sp.Count <= 2) RemoveSplineQuiet(net, index);
             else sp.RemoveAt(k);
-            net.nodes.RemoveAll(n => n.arms.Count < 2);
+            DropLooseNodes(net);
             Dirty(net);
             KaidoGenerator.RegenerateChanged(net);
             return true;
@@ -414,7 +417,7 @@ namespace KaidoTool.Editor
             foreach (var a in node.arms) if (IsParallel(net, a.spline)) return false;
             Record(net, "Delete intersection");
             RemoveNodePoint(net, node);   // 閉じた輪の継ぎ目は無くせないので隣の点へ移る
-            net.nodes.RemoveAll(n => n.arms.Count < 2);
+            DropLooseNodes(net);
             Dirty(net);
             KaidoGenerator.RegenerateChanged(net);
             return true;
@@ -449,7 +452,7 @@ namespace KaidoTool.Editor
                     var s = sps[a.spline];
                     if (s.Count > 2) s.RemoveAt(a.end ? s.Count - 1 : 0);
                 }
-                if (node.arms.Count < 2) { net.nodes.Remove(node); return; }
+                if (node.arms.Count < 2) { DropLooseNodes(net); return; }
             }
             if (node.arms.Count != 2) return;
             var A = node.arms[0]; var B = node.arms[1];
@@ -529,6 +532,211 @@ namespace KaidoTool.Editor
             net.nodes.Remove(node);
             if (farArm != null) { farArm.spline = ia; farArm.end = A.end; }
             RemoveSplineQuiet(net, ib);
+            KaidoSideLines.Normalize(net);   // 継ぎ目で分かれていた同じ沿道の線を 1 本に（袖が道の途中に出ない）
+        }
+
+        /// <summary>
+        /// 区間 cur の端（endSide）を、相手の区間 s の t の所へつなぐ。描き終わり（EndStroke）と、点を動かして端を道に落としたとき（ConnectEnd）の共通。
+        /// 相手の自由な端のそばなら端同士を継ぐ（2 本の道なり）。それ以外は相手をそこで分けて、できた交差点の枝にする。
+        /// </summary>
+        static void JoinEndToRoad(KaidoNetwork net, int cur, bool endSide, int s, float t, float spacing)
+        {
+            var container = net.splineContainer;
+            var sp = container.Splines[cur];
+            float len = container.Splines[s].GetLength();
+            float along = t * len;
+            bool nearStart = along < spacing * 0.6f, nearEnd = len - along < spacing * 0.6f;
+            bool freeS = nearStart && !HasArm(net, s, false), freeE = nearEnd && !HasArm(net, s, true);
+            if (freeS || freeE)
+            {
+                // 相手の自由な端と継ぐ（2 本の道なり）。両端とも近い短い道なら、枝の無い端のうち近い方
+                bool otherEnd = freeE && (!freeS || len - along < along);
+                var p = EndKnot(net, s, otherEnd);
+                SetEnd(sp, endSide, p);
+                var nd = new KaidoNetwork.Node { position = p };
+                nd.arms.Add(KaidoNetwork.Arm.Create(s, otherEnd, KaidoNetwork.ArmKind.Through));
+                nd.arms.Add(KaidoNetwork.Arm.Create(cur, endSide, KaidoNetwork.ArmKind.Through));
+                SmoothJoint(container.Splines[s], otherEnd, sp, endSide);   // 継ぎ目の接線をそろえる（カーブの途中で継いでも折れない）
+                net.nodes.Add(nd);
+            }
+            else
+            {
+                var nd = Split(net, s, t);
+                SetEnd(sp, endSide, nd.position);
+                nd.arms.Add(KaidoNetwork.Arm.Create(cur, endSide));
+            }
+        }
+
+        /// <summary>
+        /// 区間 cur の自由な端（endSide）を local に置いたとき、つながる相手（描き終わりと同じ吸着の範囲）。無ければ false。
+        /// node = 交差点、または s・t = 相手の区間とその上の位置。at = つながる位置（プレビュー用）。
+        /// </summary>
+        public static bool FindEndSnap(KaidoNetwork net, int cur, bool endSide, Vector3 local, out KaidoNetwork.Node node, out int s, out float t, out Vector3 at)
+        {
+            node = null; s = -1; t = 0f; at = local;
+            var sps = net.splineContainer.Splines;
+            if (cur < 0 || cur >= sps.Count || sps[cur].Count < 2 || IsParallel(net, cur) || HasArm(net, cur, endSide)) return false;
+            float half = net.SegmentWidth(cur) * 0.5f;
+            var nd = SnapNode(net, local, half);
+            if (nd != null)
+            {
+                foreach (var a in nd.arms) if (a.spline == cur) return false;   // 自分のもう一方の端がいる交差点へは戻さない
+                node = nd; at = nd.position; return true;
+            }
+            int o = NearestSpline(net, local, out float ot, out float dist, cur);
+            if (o < 0 || dist > SnapDist(net, o, half) || IsParallel(net, o)) return false;
+            s = o; t = ot; at = (Vector3)sps[o].EvaluatePosition(ot);
+            // 相手の自由な端のそばなら、つながるのはその端（JoinEndToRoad と同じ決まり）
+            float olen = sps[o].GetLength(), along = ot * olen, near = Mathf.Max(0.5f, net.brushSpacing) * 0.6f;
+            bool fs = along < near && !HasArm(net, o, false), fe = olen - along < near && !HasArm(net, o, true);
+            if (fs || fe) at = EndKnot(net, o, fe && (!fs || olen - along < along));
+            return true;
+        }
+
+        /// <summary>
+        /// 点を動かして端を落としたとき: 区間 cur の自由な端（endSide）が交差点・別の端・別の道の上にあれば、そこへつなぐ（描き終わりと同じ規則）。
+        /// つないだら true。Undo の記録は呼ぶ側（ドラッグの始めに 1 回）。
+        /// </summary>
+        public static bool ConnectEnd(KaidoNetwork net, int cur, bool endSide)
+        {
+            var container = net.splineContainer;
+            if (cur < 0 || cur >= container.Splines.Count) return false;
+            Vector3 local = EndKnot(net, cur, endSide);
+            if (!FindEndSnap(net, cur, endSide, local, out var node, out int s, out float t, out _)) return false;
+            KaidoNodes.SyncSegments(net);
+            var sp = container.Splines[cur];
+            if (node != null)
+            {
+                SetEnd(sp, endSide, node.position);
+                node.arms.Add(KaidoNetwork.Arm.Create(cur, endSide));
+            }
+            else JoinEndToRoad(net, cur, endSide, s, t, Mathf.Max(0.5f, net.brushSpacing));
+            cur = JoinSameRoads(net, cur, endSide);
+            TrimNearEnds(net, cur);
+            SmoothJoints(net, cur);
+            RampToNodes(net, cur);
+            ContinueBridges(net, cur, null);   // 橋につないだ端は、描き終わりと同じく地面に付くまで橋
+            DropLooseNodes(net);
+            for (int j = 0; j < container.Splines.Count; j++) if (!IsParallel(net, j)) TrimNearEnds(net, j, false);
+            Dirty(net);
+            KaidoGenerator.RegenerateChanged(net);
+            return true;
+        }
+
+        /// <summary>
+        /// 区間 cur の端（endSide）が枝 2 本の継ぎ目にいて、相手が同じ設定の道なら、継ぎ目を無くして 1 本の道にする（JoinAt）。1 本になった区間の番号を返す（しなければ cur）。
+        /// 1 本の道なら、急な曲がりを緩める・線を点の線に沿わせるなどの規則がそのまま効く（継ぎ目の点は動かせないので、継ぎ目のままだと折れる）。
+        /// 設定の違う 2 本は 1 本にできないので継ぎ目のまま（面ですりつける）。
+        /// </summary>
+        static int JoinSameRoads(KaidoNetwork net, int cur, bool endSide)
+        {
+            var mine = KaidoNodes.FindArm(net, cur, endSide, out var nd);
+            if (mine == null || nd == null || nd.arms.Count != 2 || nd.crosswalk) return cur;
+            var other = nd.arms[0] == mine ? nd.arms[1] : nd.arms[0];
+            if (other.spline == cur || !SameSettings(net, other.spline, cur, other.end == endSide)) return cur;
+            int keep = other.spline;
+            JoinAt(net, nd, other, mine);
+            return keep > cur ? keep - 1 : keep;
+        }
+
+        /// <summary>区間 a と b の設定が同じか（名前と橋の範囲は見ない）。幅の変わる区間・平行な区間とその親は false。flip = b が a と逆向きにつながる（一方通行・左右で車線の数が違う道は false）。</summary>
+        static bool SameSettings(KaidoNetwork net, int a, int b, bool flip)
+        {
+            var A = net.Segment(a); var B = net.Segment(b);
+            if (A == null || B == null) return false;
+            if (A.parallelOf >= 0 || B.parallelOf >= 0) return false;
+            foreach (var sg in net.segments) if (sg != null && (sg.parallelOf == a || sg.parallelOf == b)) return false;
+            if (A.endWidth > 0f && Mathf.Abs(A.endWidth - A.width) > 1e-4f) return false;
+            if (flip)
+            {
+                if (A.oneWay != KaidoNetwork.OneWay.None) return false;
+                KaidoMarkings.Counts(A.markings, 0, out int fw, out int bw);
+                if (fw != bw) return false;
+            }
+            string Key(KaidoNetwork.SegmentSettings s) { var c = KaidoNodes.CloneSegment(s); c.name = ""; c.bridges = new List<Vector2>(); return JsonUtility.ToJson(c); }
+            return Key(A) == Key(B);
+        }
+
+        /// <summary>
+        /// 交差点 node から枝 arm を外すとき、端を手前へ下げる長さ: その交差点が端を吸い寄せる範囲（SnapNode）のすぐ外。
+        /// これより近いと、外した端をその場で離したときにまた同じ交差点へつながる。区間の半分より長くはしない。
+        /// </summary>
+        public static float DetachPull(KaidoNetwork net, KaidoNetwork.Node node, KaidoNetwork.Arm arm)
+        {
+            float half = net.SegmentWidth(arm.spline) * 0.5f;
+            float r = half + 1f;
+            foreach (var a in node.arms) r = Mathf.Max(r, SnapDist(net, a.spline, half));
+            var sps = net.splineContainer.Splines; var sp = sps[arm.spline];
+            float len = sp.GetLength(), max = len * 0.5f, d = Mathf.Min(max, Mathf.Max(4f, r + 1f));
+            // 斜めに入る枝は、ほかの枝の道（その場で離すとつながる範囲）の外まで下げる
+            for (; d < max; d += 0.5f)
+            {
+                float3 p = sp.EvaluatePosition(sp.ConvertIndexUnit(arm.end ? len - d : d, PathIndexUnit.Distance, PathIndexUnit.Normalized));
+                bool near = false;
+                foreach (var a in node.arms)
+                {
+                    if (a.spline == arm.spline || a.spline < 0 || a.spline >= sps.Count) continue;
+                    SplineUtility.GetNearestPoint(sps[a.spline], p, out var q, out _);
+                    if (Flat((Vector3)p, (Vector3)q) <= SnapDist(net, a.spline, half)) { near = true; break; }
+                }
+                if (!near) break;
+            }
+            return Mathf.Min(max, d);
+        }
+
+        /// <summary>
+        /// 交差点 node から枝 arm を外す（点を動かすで、交差点の枝の端をつかんで引いたとき）。外した端は自由な端になり、交差点から pullBack だけ手前へ下がる。
+        /// 残りの枝が 2 本なら道なりの継ぎ目、1 本以下なら交差点が無くなる。平行な区間・点が 2 つ未満の区間は外さない（false）。Undo の記録は呼ぶ側。
+        /// </summary>
+        public static bool DetachArm(KaidoNetwork net, KaidoNetwork.Node node, KaidoNetwork.Arm arm, float pullBack)
+        {
+            var sps = net.splineContainer.Splines;
+            if (node == null || arm == null || !node.arms.Contains(arm) || arm.spline < 0 || arm.spline >= sps.Count) return false;
+            KaidoNodes.SyncSegments(net);
+            if (IsParallel(net, arm.spline)) return false;
+            var sp = sps[arm.spline];
+            if (sp.Count < 2) return false;
+            float len = sp.GetLength();
+            pullBack = Mathf.Min(pullBack, len * 0.5f);
+            float tt = arm.end ? 1f - pullBack / Mathf.Max(1e-3f, len) : pullBack / Mathf.Max(1e-3f, len);
+            Vector3 to = (Vector3)sp.EvaluatePosition(tt);
+            // 下がる先より交差点の側にある途中の点は消す（残すと道が折り返す）
+            float tk = sp.ConvertIndexUnit(tt, PathIndexUnit.Normalized, PathIndexUnit.Knot);
+            if (arm.end) { for (int k = sp.Count - 2; k >= 1 && k >= tk - 0.05f; k--) sp.RemoveAt(k); }
+            else { int cut = 0; for (int k = 1; k <= sp.Count - 2 && k <= tk + 0.05f; k++) cut++; for (int c = 0; c < cut; c++) sp.RemoveAt(1); }
+            SetEnd(sp, arm.end, to);
+            int ei = arm.end ? sp.Count - 1 : 0;
+            if (sp.GetTangentMode(ei) == TangentMode.Broken) sp.SetTangentMode(ei, TangentMode.AutoSmooth);   // 交差点で固定した向きを外す
+            node.arms.Remove(arm);
+            if (node.arms.Count == 2)
+            {
+                foreach (var a in node.arms) a.SetKind(KaidoNetwork.ArmKind.Through);
+                foreach (var a in node.arms) SmoothJoints(net, a.spline);
+            }
+            DropLooseNodes(net);
+            Dirty(net);
+            KaidoGenerator.RegenerateChanged(net);
+            return true;
+        }
+
+        /// <summary>
+        /// 枝が 1 本以下になった交差点を無くす。残っていた枝の端は自由な端になるので、交差点・継ぎ目で固定した向き（Broken）を自動（AutoSmooth）に戻す。
+        /// 固定した向きが残ると、その端を動かしたときに向きだけ古いままになり、端で道がねじれる。
+        /// </summary>
+        static void DropLooseNodes(KaidoNetwork net)
+        {
+            var sps = net.splineContainer.Splines;
+            foreach (var n in net.nodes)
+            {
+                if (n.arms.Count >= 2) continue;
+                foreach (var a in n.arms)
+                {
+                    if (a.spline < 0 || a.spline >= sps.Count || sps[a.spline].Count < 2) continue;
+                    var sp = sps[a.spline]; int ei = a.end ? sp.Count - 1 : 0;
+                    if (sp.GetTangentMode(ei) == TangentMode.Broken) sp.SetTangentMode(ei, TangentMode.AutoSmooth);
+                }
+            }
+            net.nodes.RemoveAll(n => n.arms.Count < 2);
         }
 
         /// <summary>平行な区間（親から作られるので点を直接いじれない）か。</summary>
@@ -560,7 +768,7 @@ namespace KaidoTool.Editor
             Record(net, "Remove road segment");
             net.splineContainer.RemoveSplineAt(index);
             KaidoNodes.OnSplineRemoved(net, index);
-            net.nodes.RemoveAll(n => n.arms.Count < 2);   // 枝 1 本になった交差点は残さない（点を消す・道の消しゴムと同じ）
+            DropLooseNodes(net);   // 枝 1 本になった交差点は残さない（点を消す・道の消しゴムと同じ）
             Dirty(net);
             KaidoGenerator.RegenerateChanged(net);
         }
@@ -631,8 +839,8 @@ namespace KaidoTool.Editor
             }
             if (extending) extendFrom = net.splineContainer.Splines[current].GetLength();
             retrace = extending ? Centerline(net.splineContainer.Splines[current], prepend) : null;
-            strokeOld = null;
-            if (extending) { strokeOld = new List<Vector3>(); foreach (var k in net.splineContainer.Splines[current]) strokeOld.Add((Vector3)k.Position); }
+            strokeOld = null; strokeOldEnd = null;
+            if (extending) { strokeOld = new List<Vector3>(); foreach (var k in net.splineContainer.Splines[current]) strokeOld.Add((Vector3)k.Position); strokeOldEnd = prepend ? strokeOld[0] : strokeOld[strokeOld.Count - 1]; }
             Dirty(net);
         }
 
@@ -786,27 +994,7 @@ namespace KaidoTool.Editor
                     else if (s >= 0 && dist <= SnapDist(net, s, half))
                     {
                         if (dist > half + 1f) KaidoDiag.Hit("stroke.wideSnap");
-                        float len = container.Splines[s].GetLength();
-                        float along = t * len;
-                        bool nearStart = along < spacing * 0.6f, nearEnd = len - along < spacing * 0.6f;
-                        if ((nearStart && !HasArm(net, s, false)) || (nearEnd && !HasArm(net, s, true)))
-                        {
-                            // 相手の自由な端と継ぐ（2 本の道なり）
-                            bool otherEnd = nearEnd;
-                            var p = EndKnot(net, s, otherEnd);
-                            SetEnd(sp, endSide, p);
-                            var nd = new KaidoNetwork.Node { position = p };
-                            nd.arms.Add(KaidoNetwork.Arm.Create(s, otherEnd, KaidoNetwork.ArmKind.Through));
-                            nd.arms.Add(KaidoNetwork.Arm.Create(current, endSide, KaidoNetwork.ArmKind.Through));
-                            SmoothJoint(container.Splines[s], otherEnd, sp, endSide);   // 継ぎ目の接線をそろえる（カーブの途中で継いでも折れない）
-                            net.nodes.Add(nd);
-                        }
-                        else
-                        {
-                            var nd = Split(net, s, t);
-                            SetEnd(sp, endSide, nd.position);
-                            nd.arms.Add(KaidoNetwork.Arm.Create(current, endSide));
-                        }
+                        JoinEndToRoad(net, current, endSide, s, t, spacing);
                     }
                 }
             }
@@ -841,6 +1029,7 @@ namespace KaidoTool.Editor
                 }
                 if (!strokeOver) { foreach (int pc in pieces) MergeCloseKnots(net, container.Splines[pc]); FollowDrawn(net, pieces); }
                 foreach (int pc in pieces) { EvenSpans(net, pc, StrokeKeep(net)); SmoothJoints(net, pc); }   // 点の間隔をそろえる（自動の接線が行き過ぎない）
+                foreach (int pc in pieces) ContinueBridges(net, pc, extending ? strokeOldEnd : null);   // 橋に続けて引いた所は、地面に付くまで橋
                 if (BrushViaduct && BrushHeight > 0f) foreach (int pc in pieces) Viaduct(net, pc);
                 // ブラシの沿道（道路タイプで入る歩道・ガードレールなど）を、新しく引いた区間に付ける
                 if (!extending) foreach (int pc in pieces) KaidoRoadTypes.PaintBrushSides(net, pc);
@@ -864,7 +1053,7 @@ namespace KaidoTool.Editor
                 if (HasArm(net, j, false) && HasArm(net, j, true)) continue;
                 RemoveSplineQuiet(net, j);
             }
-            net.nodes.RemoveAll(n => n.arms.Count < 2);
+            DropLooseNodes(net);
             // 横切った所で分けた区間（描いた線も、横切られた道も）の端で、道が折り返す隣の点を消す
             for (int j = 0; j < container.Splines.Count; j++) if (!IsParallel(net, j)) TrimNearEnds(net, j, false);
             current = -1; startNode = null;
@@ -1615,6 +1804,68 @@ namespace KaidoTool.Editor
             }
         }
 
+        /// <summary>
+        /// 橋に続けて引いた道: 橋につないだ端（その交差点・継ぎ目の向こうの区間が端まで橋）と、橋の端から延ばした所（oldEnd: 延ばす前の端の点。ローカル）から、
+        /// 地面（GroundY）より KaidoGradeSep.BridgeAbove 以上高い間は橋の範囲を続ける（地面に付くまで欄干・桁・橋脚が付き、路面だけが宙に浮かない）。
+        /// </summary>
+        static void ContinueBridges(KaidoNetwork net, int s, Vector3? oldEnd)
+        {
+            KaidoNodes.SyncSegments(net);
+            var sps = net.splineContainer.Splines;
+            if (s < 0 || s >= sps.Count || s >= net.segments.Count) return;
+            var sp = sps[s];
+            float len = sp.GetLength();
+            if (len < 1f) return;
+            var starts = new List<(float d, int dir)>();   // 始める所と進む向き（区間の距離が増える +1 / 減る -1）
+            foreach (bool end in new[] { false, true })
+            {
+                if (KaidoNodes.FindArm(net, s, end, out var node) == null || node == null) continue;
+                foreach (var a in node.arms)
+                {
+                    if ((a.spline == s && a.end == end) || a.spline < 0 || a.spline >= sps.Count) continue;
+                    float la = sps[a.spline].GetLength();
+                    float reach = node.arms.Count >= 3 ? Mathf.Max(3f, net.SegmentMaxWidth(a.spline)) : 1.5f;   // 交差点は口から先が面
+                    if (!KaidoGradeSep.OnBridge(net, a.spline, a.end ? la : 0f, la, reach)) continue;
+                    starts.Add((end ? len : 0f, end ? -1 : 1));
+                    break;
+                }
+            }
+            if (oldEnd.HasValue)
+            {
+                SplineUtility.GetNearestPoint(sp, (float3)oldEnd.Value, out var np, out float t);
+                float d = t * len;
+                // 延ばす前の端の片側だけが橋（橋の端まで延ばす前の道）なら、橋でない側（延ばした所）へ
+                bool back = KaidoGradeSep.OnBridge(net, s, d - 2f, len, 1.5f), fwd = KaidoGradeSep.OnBridge(net, s, d + 2f, len, 1.5f);
+                if (Flat((Vector3)np, oldEnd.Value) < 0.5f && back != fwd)
+                {
+                    // 始めるのは今の橋の範囲の端から（近い点で測った d から始めると、範囲との間に細い隙間が残って 2 つの橋になる）
+                    int dir = back ? 1 : -1;
+                    foreach (var r in net.segments[s].bridges ?? new List<Vector2>())
+                    {
+                        float edge = (dir > 0 ? r.y : r.x) * len;
+                        if (Mathf.Abs(edge - d) < 2f) { d = edge; break; }
+                    }
+                    starts.Add((d, dir));
+                }
+            }
+            // 地面から上げて引いた道（高架にしない）は、上げた高さまで下りた所で橋を終える（そこから先は上げた道）
+            float above = Mathf.Max(KaidoGradeSep.BridgeAbove, !BrushViaduct && BrushHeight > 0f ? BrushHeight + 0.5f : 0f);
+            foreach (var (d0, dir) in starts)
+            {
+                float last = float.NaN;
+                for (float x = d0; x >= -1e-3f && x <= len + 1e-3f; x += dir)
+                {
+                    float xc = Mathf.Clamp(x, 0f, len);
+                    Vector3 w = net.transform.TransformPoint((Vector3)sp.EvaluatePosition(sp.ConvertIndexUnit(xc, PathIndexUnit.Distance, PathIndexUnit.Normalized)));
+                    if (w.y - GroundY(net, w) < above) break;
+                    last = xc;
+                }
+                if (float.IsNaN(last) || Mathf.Abs(last - d0) < 1f) continue;
+                KaidoGradeSep.AddBridge(net.segments[s], Mathf.Min(d0, last) / len, Mathf.Max(d0, last) / len);
+                KaidoDiag.Hit("stroke.bridgeOn");
+            }
+        }
+
         static bool FindCrossing(KaidoNetwork net, int s, out int other, out float ts, out float to, out Vector3 at)
         {
             other = -1; ts = to = 0f; at = default;
@@ -2083,7 +2334,7 @@ namespace KaidoTool.Editor
                 e.Use();
                 if (nk >= 0)
                 {
-                    // 足した点を選んで「点を動かす」へ（そのまま矢印で動かせる）。Shift なら点を足すのまま
+                    // 足した点を選んで「点を動かす」へ（そのまま引いて動かせる）。Shift なら点を足すのまま
                     if (!keep) Start(net, Mode.MoveKnot);
                     KaidoKnotHandles.Select(net, s, nk);
                 }
@@ -2153,14 +2404,34 @@ namespace KaidoTool.Editor
 
             if (CurrentMode == Mode.MoveKnot || CurrentMode == Mode.RemoveKnot)
             {
-                // 点は KaidoKnotHandles が出す。点の無い所をクリックしても選択を変えない（点を動かすなら選んだ点を外す）
-                if (e.GetTypeForControl(id) == EventType.MouseDown && e.button == 0 && !e.alt && HandleUtility.nearestControl == id)
+                // 点は KaidoKnotHandles が出す。点の無い所をクリックしても選択を変えない（点を動かすなら選んだ点を外す）。
+                // 点を動かす: 点の無い所から Shift を押して引くと、囲んだ点を選びに足す（Shift なしでは囲まない）
+                var et = e.GetTypeForControl(id);
+                if (et == EventType.MouseDown && e.button == 0 && !e.alt && HandleUtility.nearestControl == id)
                 {
                     GUIUtility.hotControl = id;
-                    if (CurrentMode == Mode.MoveKnot) KaidoKnotHandles.Clear();
+                    boxing = CurrentMode == Mode.MoveKnot && e.shift; boxA = boxB = e.mousePosition;
+                    if (CurrentMode == Mode.MoveKnot && !e.shift) KaidoKnotHandles.Clear();
                     e.Use(); SceneView.RepaintAll();
                 }
-                if (e.GetTypeForControl(id) == EventType.MouseUp && GUIUtility.hotControl == id) { GUIUtility.hotControl = 0; e.Use(); }
+                if (et == EventType.MouseDrag && GUIUtility.hotControl == id && boxing) { boxB = e.mousePosition; e.Use(); view.Repaint(); }
+                if (et == EventType.MouseUp && GUIUtility.hotControl == id)
+                {
+                    GUIUtility.hotControl = 0;
+                    if (boxing && (boxB - boxA).magnitude > 4f) KaidoKnotHandles.AddInRect(net, view, Rect.MinMaxRect(Mathf.Min(boxA.x, boxB.x), Mathf.Min(boxA.y, boxB.y), Mathf.Max(boxA.x, boxB.x), Mathf.Max(boxA.y, boxB.y)));
+                    boxing = false;
+                    e.Use(); SceneView.RepaintAll();
+                }
+                if (e.type == EventType.Repaint && boxing && GUIUtility.hotControl == id)
+                {
+                    var r = Rect.MinMaxRect(Mathf.Min(boxA.x, boxB.x), Mathf.Min(boxA.y, boxB.y), Mathf.Max(boxA.x, boxB.x), Mathf.Max(boxA.y, boxB.y));
+                    Handles.BeginGUI();
+                    EditorGUI.DrawRect(r, new Color(0.3f, 0.7f, 1f, 0.15f));
+                    var line = new Color(0.3f, 0.7f, 1f, 0.9f);
+                    EditorGUI.DrawRect(new Rect(r.xMin, r.yMin, r.width, 1f), line); EditorGUI.DrawRect(new Rect(r.xMin, r.yMax - 1f, r.width, 1f), line);
+                    EditorGUI.DrawRect(new Rect(r.xMin, r.yMin, 1f, r.height), line); EditorGUI.DrawRect(new Rect(r.xMax - 1f, r.yMin, 1f, r.height), line);
+                    Handles.EndGUI();
+                }
                 return;
             }
 
@@ -2176,8 +2447,29 @@ namespace KaidoTool.Editor
                 if (current >= 0)
                 {
                     Vector3 from = net.transform.TransformPoint(EndKnot(net, current, !prepend));
-                    if (strokeStraight) Handles.DrawAAPolyLine(3f, from + Vector3.up * 0.2f, world + Vector3.up * 0.2f);
-                    else Handles.DrawDottedLine(from, world, 4f);
+                    Color c = Handles.color;
+                    // 置いた点（この 1 本で足した点）のまわりに、点の最低間隔の円（これより近い点は描き終わりにまとめる）
+                    float gap = net.brushMinKnotGap;
+                    var sp = net.splineContainer.Splines[current];
+                    int old = strokeOld != null ? strokeOld.Count : 0, n0 = prepend ? 0 : old, n1 = prepend ? sp.Count - old : sp.Count;
+                    if (gap > 0f)
+                    {
+                        Handles.color = new Color(1f, 1f, 1f, 0.5f);
+                        for (int k = Mathf.Max(0, n0); k < Mathf.Min(sp.Count, n1); k++)
+                            Handles.DrawWireDisc(net.transform.TransformPoint((Vector3)sp[k].Position) + Vector3.up * 0.2f, Vector3.up, gap);
+                    }
+                    // 最後の点からカーソルまで: 道幅の半透明の帯
+                    Vector3 dir = world - from; dir.y = 0f;
+                    if (dir.sqrMagnitude > 1e-4f)
+                    {
+                        Vector3 rt = Vector3.Cross(Vector3.up, dir.normalized) * (net.SegmentWidth(current) * 0.5f), up = Vector3.up * 0.2f;
+                        Handles.color = new Color(c.r, c.g, c.b, 0.25f);
+                        Handles.DrawAAConvexPolygon(from - rt + up, from + rt + up, world + rt + up, world - rt + up);
+                        Handles.color = new Color(c.r, c.g, c.b, 0.7f);
+                        Handles.DrawAAPolyLine(2f, from - rt + up, world - rt + up);
+                        Handles.DrawAAPolyLine(2f, from + rt + up, world + rt + up);
+                    }
+                    Handles.color = c;
                 }
                 foreach (var nd in net.nodes)
                 {
@@ -2400,6 +2692,22 @@ namespace KaidoTool.Editor
             float PreviewOffset(int ps, float baseLat) => paintMode ? (PaintTarget == KaidoNetwork.PaintTarget.EdgeLine ? -0.4f : -net.SegmentWidth(ps) * 0.5f) : erase ? baseLat : baseLat + SideOffset;
             if (e.type == EventType.Repaint)
             {
+                // 「テレインを合わせない」を選んでいる間は、塗ってある範囲を道幅いっぱいの土の色の帯で出す（ほかの種類は路面の線や橋で見える）
+                if (paintMode && PaintTarget == KaidoNetwork.PaintTarget.NoTerrain && net.roadPaints != null)
+                {
+                    foreach (var r in net.roadPaints)
+                    {
+                        if (r == null || r.target != KaidoNetwork.PaintTarget.NoTerrain || r.spline < 0 || r.spline >= net.splineContainer.Splines.Count) continue;
+                        float lo = Mathf.Min(r.from, r.to), hi = Mathf.Max(r.from, r.to);
+                        var ra = SidePolyline(net, r.spline, lo, hi, false, 0f); var la = SidePolyline(net, r.spline, lo, hi, true, 0f);
+                        if (ra.Length < 2 || la.Length != ra.Length) continue;
+                        Handles.color = new Color(0.6f, 0.35f, 0.1f, 0.4f);
+                        for (int k = 0; k + 1 < ra.Length; k++) Handles.DrawAAConvexPolygon(la[k], ra[k], ra[k + 1], la[k + 1]);
+                        Handles.color = new Color(0.6f, 0.35f, 0.1f, 1f);
+                        Handles.DrawAAPolyLine(4f, ra); Handles.DrawAAPolyLine(4f, la);
+                        Handles.DrawAAPolyLine(4f, la[0], ra[0]); Handles.DrawAAPolyLine(4f, la[la.Length - 1], ra[ra.Length - 1]);
+                    }
+                }
                 if (sideSpline >= 0)
                 {
                     Handles.color = brush;

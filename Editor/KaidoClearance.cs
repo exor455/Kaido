@@ -255,6 +255,22 @@ namespace KaidoTool.Editor
         }
 
         /// <summary>
+        /// 区間 spline の距離 d の所の、この区間の取り分（近すぎる道との中間の線。口で全幅に戻す前）の横位置の範囲（中心から。左が負）。
+        /// 切っていない側は ±∞。len は区間の長さ。近すぎる道が無い区間は false。路面の標示（文字・矢印・◇・横断歩道・停止線）はこの中にだけ置く。
+        /// </summary>
+        public static bool Share(KaidoNetwork net, int spline, float len, float d, out float lo, out float hi)
+        {
+            lo = float.NegativeInfinity; hi = float.PositiveInfinity;
+            var p = Get(net, spline);
+            if (p == null) return false;
+            At(p.d, p.mL, p.mR, d, out float l, out float r);
+            float half = net.SegmentWidthAt(spline, len > 0f ? Mathf.Clamp01(d / len) : 0f) * 0.5f;
+            if (l > 0f) lo = -half + l;
+            if (r > 0f) hi = half - r;
+            return true;
+        }
+
+        /// <summary>
         /// 区間 spline の left の側の from..to（区間の距離）のうち、縁を切っていない範囲（沿道を作ってよい所）。
         /// 切った所の前後は調べた間隔 1 つ分まで広げて外す（縁が相手の縁に触れ始める所から、縁の向こうは相手の車道）。両端の先へ続く切った所は端の先まで。
         /// </summary>

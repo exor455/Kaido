@@ -594,24 +594,36 @@ namespace KaidoTool.Editor
                 // o から dir へ床版の縁を探し（x0 から）、縁に欄干が無ければ数える。
                 // 縁より手前で欄干（道に沿って前後 0.5m 続く高い物。柱・標識は数えない）を越えたら、その先は床版でない（隣の道路の路面が欄干の外に接していても縁としない）
                 bool Tall(Vector3 q, float deckY) => Physics.Raycast(new Ray(new Vector3(q.x, deckY + 3f, q.z), Vector3.down), out var th, 3f, 1 << SideLayer) && th.point.y > deckY + 0.5f;
+                // 床版の面は坂でもたどる（隣の枝が坂で下る交差点の床版）: 面を探す高さ（±0.4m）を、当たった面の方へ 1 歩（0.1m）ごとに 1.5cm まで（勾配 15%）寄せる。
+                // 縁石・仕切りの段では寄らない。欄干は縁の点のまわり 0.4m（斜めに調べても同じ幅）
                 void RailEdge(Vector3 o, Vector3 dir, float deckY, float x0, System.Func<Vector3, bool> beyond = null)
                 {
-                    float edge = float.NaN;
+                    float edge = float.NaN, edgeY = deckY, y = deckY;
                     Vector3 along = Vector3.Cross(Vector3.up, dir);
+                    // 欄干を越えた（どれかの向きに前後 0.5m 続く高い物。柱・標識は数えない）
+                    bool Across(Vector3 q, float fy)
+                    {
+                        if (!Tall(q, fy)) return false;
+                        for (int k = 0; k < 4; k++) { Vector3 v = Quaternion.AngleAxis(45f * k, Vector3.up) * along * 0.5f; if (Tall(q + v, fy) && Tall(q - v, fy)) return true; }
+                        return false;
+                    }
                     for (float x = x0; x < 30f; x += 0.1f)
                     {
                         Vector3 q = o + dir * x;
-                        if (!float.IsNaN(edge) && Tall(q, deckY) && Tall(q + along * 0.5f, deckY) && Tall(q - along * 0.5f, deckY)) return;
-                        if (Physics.Raycast(new Ray(new Vector3(q.x, deckY + 0.4f, q.z), Vector3.down), out var hh, 0.8f, surf) && hh.normal.y > 0.8f) edge = x; else if (!float.IsNaN(edge) && x - edge > 0.3f) break;
+                        if (!float.IsNaN(edge) && Across(q, y)) return;
+                        if (Physics.Raycast(new Ray(new Vector3(q.x, y + 0.4f, q.z), Vector3.down), out var hh, 0.8f, surf) && hh.normal.y > 0.8f) { edge = x; edgeY = hh.point.y; y += Mathf.Clamp(hh.point.y - y, -0.015f, 0.015f); }
+                        else if (!float.IsNaN(edge) && x - edge > 0.3f) break;
                     }
                     if (float.IsNaN(edge) || (beyond != null && beyond(o + dir * edge))) return;
                     bool rail = false;
-                    for (float x = edge - 0.4f; x <= edge + 0.3f && !rail; x += 0.02f)
-                    {
-                        Vector3 q = o + dir * x;
-                        if (Physics.Raycast(new Ray(new Vector3(q.x, deckY + 3f, q.z), Vector3.down), out var hh, 3f, 1 << SideLayer) && hh.point.y > deckY + 0.5f) rail = true;
-                    }
-                    if (!rail) Add(Kind.RailOffDeck, o + dir * edge, $"from ({o.x:F1},{o.z:F1}) x{edge:F1}");
+                    Vector3 e = o + dir * edge;
+                    for (float rr = 0f; rr <= 0.4f + 1e-4f && !rail; rr += 0.05f)
+                        for (int k = 0; k < (rr == 0f ? 1 : 16) && !rail; k++)
+                        {
+                            Vector3 q = e + Quaternion.AngleAxis(22.5f * k, Vector3.up) * dir * rr;
+                            if (Physics.Raycast(new Ray(new Vector3(q.x, edgeY + 3f, q.z), Vector3.down), out var hh, 3f, 1 << SideLayer) && hh.point.y > edgeY + 0.5f) rail = true;
+                        }
+                    if (!rail) Add(Kind.RailOffDeck, e, $"from ({o.x:F1},{o.z:F1}) x{edge:F1}");
                 }
                 // 枝 3 本以上の交差点の口（枝の切り口 trim）より面の側は、中心線の横の先が脇道の口に続くので区間の点では見ない。
                 // 面が橋（KaidoRoadside.FaceIsBridge）なら、面の外周（角の曲線）から外へ床版の縁を探して見る（欄干は角の歩道の外縁か角の曲線に沿う）
@@ -724,6 +736,9 @@ namespace KaidoTool.Editor
                                 // 隙間は向かい合う縁の間の帯: 縁に沿って ±0.15m ずらしても（自分の面がある所では）向こう側に同じ面がある。
                                 // 面の外周のへこんだ角（歩道の外縁が角で折れる所）では、外向きの先にあるのは同じ面の折れた先で、ずらすと外れる
                                 Vector3 te = (b - a) / el; bool strip = true;
+                                // ずらした先の自分の面は、縁に沿った坂の分だけ高さが違ってよい（上向きの面の傾きの上限まで。同じ高さに限ると、
+                                // 坂の縁では自分の面が無いことになり、へこんだ角の先の短い辺が帯に見える）
+                                float ownTol = GapTol + 0.15f * Mathf.Sqrt(1f / (up * up) - 1f);
                                 // 向こう側の縁までの幅（0.3m まで）。帯なら向かいの縁はほぼ平行で、縁に沿ってずらしても幅がほとんど変わらない。
                                 // 外縁の鋭いへこんだ角（鋭角の街区の角 Q）は向かいの縁が角から開いていくので、ずらすと幅が大きく変わる
                                 float Width(Vector3 o) { for (float t = 0.035f; t <= 0.3f + 1e-4f; t += 0.015f) if (!float.IsNaN(Surface(o + n * t, m.y, maxStep, mask, esub, up: up))) return t; return float.NaN; }
@@ -731,7 +746,7 @@ namespace KaidoTool.Editor
                                 foreach (float sh in new[] { -0.15f, 0.15f })
                                 {
                                     Vector3 o2 = m + te * sh;
-                                    if (float.IsNaN(Surface(o2 - n * 0.035f, m.y, GapTol, mask, esub, up: up))) continue;
+                                    if (float.IsNaN(Surface(o2 - n * 0.035f, m.y, ownTol, mask, esub, up: up))) continue;
                                     float w2 = Width(o2);
                                     if (float.IsNaN(w2) || Mathf.Abs(w2 - w0) > 0.15f * FacingTan) { strip = false; break; }
                                 }
@@ -776,6 +791,18 @@ namespace KaidoTool.Editor
                                     if (dy >= 0.10f) break;   // 縁石
                                     if (dy >= 0.025f)
                                     {
+                                        // 調べる線が縁石と歩道面の境目にほぼ沿って進む所（分離帯の鼻先の下を通る交差点の舗装の縁など）は、境目ちょうどの点で
+                                        // どちらの面にも当たらず、先で歩道面にだけ当たる: 歩道面の点の横 3cm に縁石の高さの面があれば、縁石の境目で切れていない
+                                        bool besideCurb = false;
+                                        Vector3 side = new Vector3(-n.z, 0f, n.x);
+                                        foreach (float sx in new[] { -0.03f, 0.03f })
+                                        {
+                                            Vector3 qs = q + side * sx;
+                                            foreach (var h in Physics.RaycastAll(new Ray(new Vector3(qs.x, m.y + 0.5f, qs.z), Vector3.down), 0.8f, 1 << SideLayer))
+                                                if (h.normal.y > 0.8f && h.point.y - m.y >= 0.10f && h.point.y <= m.y + 0.4f) { besideCurb = true; break; }
+                                            if (besideCurb) break;
+                                        }
+                                        if (besideCurb) break;
                                         // 縁石の線のある側だけ（縁石の線の無い歩道は段差の無い歩道面、側溝・柵の土台は縁石が無くて正しい）。横断歩道の歩く帯の中（縁石を下げる所）は除く
                                         // 縁石の側かは、歩道面の点 q のいちばん近い区間の側と、走査を始めた車道の縁（m の 5cm 内側）の区間の側の両方で見る
                                         // （縁石付きの歩道は、どの区間の車道に接する所でも縁石で接する。KaidoRoadside.OuterCurbs）
@@ -1067,6 +1094,12 @@ namespace KaidoTool.Editor
                     {
                         Vector3 c = (p0 + p1 + p2) / 3f;
                         if (mi >= roadMfs.Count && !WalkHeight(c)) continue;
+                        // 足の載らない細い面（縁石の天端の面取り 1cm など）は歩ける面でない: いちばん長い辺からの高さ（面の幅）が 3cm 未満なら見ない
+                        // （細い面の真ん中は、原点から遠い所では当たり判定の計算の精度より細く、隣の面との間を素通りすることがある）
+                        {
+                            float lmax = Mathf.Max((p1 - p0).magnitude, Mathf.Max((p2 - p1).magnitude, (p0 - p2).magnitude));
+                            if (lmax > 1e-6f && Vector3.Cross(p1 - p0, p2 - p0).magnitude / lmax < 0.03f) continue;
+                        }
                         if (done.Contains(PK(Mathf.FloorToInt(c.x), Mathf.FloorToInt(c.z))) || Covered(c)) continue;
                         done.Add(PK(Mathf.FloorToInt(c.x), Mathf.FloorToInt(c.z)));
                         float cy = ColY(c, c.y);
@@ -1301,14 +1334,18 @@ namespace KaidoTool.Editor
             return true;
         }
 
-        /// <summary>上向きの面（法線の y が up 以上）の縁の辺（位置で 1mm に丸めて、1 つの三角形にしか使われない辺）と、その三角形の残りの頂点。ワールド座標。</summary>
+        /// <summary>
+        /// 上向きの面（法線の y が up 以上）の縁の辺（位置で 1mm に丸めて、1 つの三角形にしか使われない辺）と、その三角形の残りの頂点。ワールド座標。
+        /// 急な面（法線の y が SteepY 以上。壁でない面）が同じ辺から続いていれば縁ではない（急な面取り・島の急な斜面のとなり。面は切れていない）。
+        /// </summary>
+        const float SteepY = 0.3f;
         static IEnumerable<(Vector3 a, Vector3 b, Vector3 inward, int sub)> UpBoundary(Mesh mesh, Matrix4x4 W, float up = UpY)
         {
             if (mesh == null || mesh.vertexCount == 0) yield break;
             var v = mesh.vertices;
             for (int i = 0; i < v.Length; i++) v[i] = W.MultiplyPoint3x4(v[i]);
             long Q(Vector3 p) => ((long)Mathf.RoundToInt(p.x * 1000f) * 73856093L) ^ ((long)Mathf.RoundToInt(p.y * 1000f) * 19349663L) ^ ((long)Mathf.RoundToInt(p.z * 1000f) * 83492791L);
-            var edges = new Dictionary<(long, long), (int count, Vector3 a, Vector3 b, Vector3 c, int sub)>();
+            var edges = new Dictionary<(long, long), (int count, bool up, Vector3 a, Vector3 b, Vector3 c, int sub)>();
             for (int s = 0; s < mesh.subMeshCount; s++)
             {
                 var t = mesh.GetTriangles(s);
@@ -1316,17 +1353,19 @@ namespace KaidoTool.Editor
                 {
                     Vector3 p0 = v[t[i]], p1 = v[t[i + 1]], p2 = v[t[i + 2]];
                     Vector3 nn = Vector3.Cross(p1 - p0, p2 - p0);
-                    if (nn.sqrMagnitude < 1e-12f || nn.normalized.y < up) continue;
+                    if (nn.sqrMagnitude < 1e-12f) continue;
+                    float ny = nn.normalized.y;
+                    if (ny < Mathf.Min(up, SteepY)) continue;
                     foreach (var (x, y, z) in new[] { (p0, p1, p2), (p1, p2, p0), (p2, p0, p1) })
                     {
                         long ka = Q(x), kb = Q(y);
                         var key = ka < kb ? (ka, kb) : (kb, ka);
-                        if (edges.TryGetValue(key, out var e)) edges[key] = (e.count + 1, e.a, e.b, e.c, e.sub);
-                        else edges[key] = (1, x, y, z, s);
+                        if (edges.TryGetValue(key, out var e)) edges[key] = (e.count + 1, e.up, e.a, e.b, e.c, e.sub);
+                        else edges[key] = (1, ny >= up, x, y, z, s);
                     }
                 }
             }
-            foreach (var e in edges.Values) if (e.count == 1) yield return (e.a, e.b, e.c, e.sub);
+            foreach (var e in edges.Values) if (e.count == 1 && e.up) yield return (e.a, e.b, e.c, e.sub);
         }
 
         // ================= 8 決定性 =================

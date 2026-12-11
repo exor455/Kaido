@@ -41,6 +41,8 @@ namespace KaidoTool.Editor
         /// 延ばした分も歩道は角の歩道として続き、縁石側の高さは直線の歩道と同じなので、そのまま立てられる）。ComputeWalkCuts が埋める。
         /// </summary>
         public static Dictionary<(int spline, bool end, bool left), float> StandCuts;
+        /// <summary>角の歩道が街区の角 Q まで受け持てなかった枝の組（区間が短く、切り詰めが区間の半分で止まった）。その先で重なる分は直線の歩道どうしが突き合わせる。</summary>
+        public static HashSet<(int a, int b)> ShortPairs;
 
         /// <summary>Generator が沿道を作る間だけ: 区間ごとの切り詰めていないストリップ。角の歩道の端（EdgePoint）を直線の歩道と同じ補間で決める。</summary>
         public static List<Sample>[] CenterStrips;
@@ -158,6 +160,7 @@ namespace KaidoTool.Editor
                 ColliderOut = colOut;
                 lastMats = mats;
                 var coverB = Snap(b); var coverC = Snap(colOut);
+                noseHalf = half;
                 try
                 {
                 int sub = SubOf(mats, MaterialOf(r));
@@ -185,7 +188,8 @@ namespace KaidoTool.Editor
                     {
                         // 幅が自動: 向かいの車道（の歩道）まで埋める。向かいが無ければ 2.5m。上下線の間に置けば中央分離帯になる
                         var lim = OuterLimit(net, edges, strip, r.spline, sgn, half + Mathf.Max(0f, off), AutoMaxWidth, true);
-                        walkOuter = d => { var o = lim(d); if (!o.joined && o.w > 2.5f) { o.w = 2.5f; o.road = false; } return o; };   // 2.5m で止めた所は車道に届かない
+                        walkOuter = LevelOuter(d => { var o = lim(d); if (!o.joined && o.w > 2.5f) { o.w = 2.5f; o.road = false; } return o; },   // 2.5m で止めた所は車道に届かない
+                            strip, sgn * (half + off), sgn, AutoMaxWidth, walkFrom, walkTo);
                         // 横断歩道の所では切る（分離帯の切れ目は交差点側で舗装し、横断歩道の縞を通す）。手前の短い残りも作らない
                         var cuts = new List<(float a, float b)>();
                         var keepLow = new List<(float a, float b, float top)>();
@@ -225,7 +229,7 @@ namespace KaidoTool.Editor
                     }
                     else
                     {
-                        walkOuter = OuterLimit(net, edges, strip, r.spline, sgn, half + Mathf.Max(0f, off), SidewalkWidth(r));
+                        walkOuter = LevelOuter(OuterLimit(net, edges, strip, r.spline, sgn, half + Mathf.Max(0f, off), SidewalkWidth(r)), strip, sgn * (half + off), sgn, SidewalkWidth(r), walkFrom, walkTo);
                         SidewalkRanges(b, strip, from, to, sgn * (half + off), sgn, SidewalkWidth(r), sub, WalkSub(mats, r, sub), low);
                     }
                     }
@@ -258,7 +262,7 @@ namespace KaidoTool.Editor
                 AddType(b, strip, from, to, sgn * (half + off), sgn, r, sub, false, mats);
                 ColliderFor(r, strip, from, to, sgn * (half + off), sgn, false);
                 }
-                finally { CoverApply(net, r, b, coverB, colOut, coverC); }
+                finally { noseHalf = -1f; CoverApply(net, r, b, coverB, colOut, coverC); }
                 }
             }
             // 路面の塗りの中央線のポール（区間ごと。沿道の線と同じ形・色）
@@ -414,6 +418,7 @@ namespace KaidoTool.Editor
                         rail.left = sgn < 0;
                         KaidoMeshBuilder.ShiftSide = sgn;
                         var open = KaidoClearance.Open(net, s, sgn < 0, from, to);   // 近すぎる道と縁を切り合った所（縁の向こうは相手の床版）には立てない
+                        open = OffOtherDecks(net, s, strip, sgn * (half + off), open, geoms, len);   // 交差点の口の先で隣の枝の床版に載る所にも立てない
                         foreach (var (ra, rb) in open)
                         {
                             if (rb - ra < 0.3f) continue;
@@ -484,6 +489,118 @@ namespace KaidoTool.Editor
                 }
             }
             ColliderOut = null;
+        }
+
+        /// <summary>交差点 g の枝ごとの床版（中心線: 交差点の側から 1m おき 80m まで、半幅: 車道＋層 0 の歩道。左右別々に。hl = 中心線の向きで左、hr = 右）。</summary>
+        static List<(List<Vector3> pts, float hl, float hr, KaidoNodes.Approach ap)> ArmDecks(KaidoNetwork net, KaidoNodes.Geometry g)
+        {
+            var sps = net.splineContainer.Splines;
+            var res = new List<(List<Vector3> pts, float hl, float hr, KaidoNodes.Approach ap)>();
+            foreach (var ap in g.approaches)
+            {
+                if (ap.arm.spline < 0 || ap.arm.spline >= sps.Count) continue;
+                var sp = sps[ap.arm.spline]; float lo = sp.GetLength();
+                var pts = new List<Vector3>();
+                for (float x = 0f; x <= Mathf.Min(lo, 80f) + 1e-3f; x += 1f)
+                {
+                    float d = Mathf.Clamp(ap.arm.end ? lo - x : x, 0f, lo);
+                    pts.Add((Vector3)sp.EvaluatePosition(sp.ConvertIndexUnit(d, PathIndexUnit.Distance, PathIndexUnit.Normalized)));
+                }
+                if (pts.Count < 2) continue;
+                float w = net.SegmentMaxWidth(ap.arm.spline) * 0.5f;
+                float hL = w + RailOff(net, ap.arm.spline, true, 0f, lo, lo), hR = w + RailOff(net, ap.arm.spline, false, 0f, lo, lo);
+                res.Add((pts, ap.arm.end ? hR : hL, ap.arm.end ? hL : hR, ap));   // 終点の枝は区間と逆向きに並べるので左右が入れ替わる
+            }
+            return res;
+        }
+
+        /// <summary>
+        /// 点 q（ローカル）が、skip でない枝の床版の上（縁の 5cm 内側より内、高さの差 1m 未満）か。
+        /// edge なら、枝の口より先で床版の縁の上（縁から 10cm 以内）も含める（そこは枝の欄干が立つ所。交差点の面の欄干は立てない）。
+        /// </summary>
+        static bool OnArmDeck(Vector3 q, List<(List<Vector3> pts, float hl, float hr, KaidoNodes.Approach ap)> bands, KaidoNodes.Approach skip, bool edge = false)
+        {
+            foreach (var (pts, hl, hr, ap) in bands)
+            {
+                if (ap == skip) continue;
+                float run = 0f;
+                for (int k = 0; k + 1 < pts.Count; k++)
+                {
+                    Vector3 a = pts[k], c = pts[k + 1];
+                    Vector2 ab = new Vector2(c.x - a.x, c.z - a.z), aq = new Vector2(q.x - a.x, q.z - a.z);
+                    float u = Mathf.Clamp01(Vector2.Dot(aq, ab) / Mathf.Max(1e-6f, ab.sqrMagnitude));
+                    Vector3 m = Vector3.Lerp(a, c, u);
+                    float dist = new Vector2(q.x - m.x, q.z - m.z).magnitude;
+                    float oh = ab.x * aq.y - ab.y * aq.x > 0f ? hl : hr;   // 上から見て中心線の左か右か
+                    if (Mathf.Abs(q.y - m.y) < 1f && (dist < oh - 0.05f || (edge && dist < oh + 0.1f && run + u * ab.magnitude > ap.trim + 0.05f))) return true;
+                    run += ab.magnitude;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>帯 strip の横 lat の線の a..b のうち、on（その点）が真の所の範囲（0.1m 刻み）。</summary>
+        static List<(float a, float b)> Covered(List<Sample> strip, float lat, float a, float b, System.Func<Vector3, bool> on)
+        {
+            var res = new List<(float a, float b)>();
+            float start = float.NaN, prev = a;
+            int n = Mathf.Max(1, Mathf.CeilToInt((b - a) / 0.1f));
+            for (int k = 0; k <= n; k++)
+            {
+                float d = Mathf.Lerp(a, b, k / (float)n);
+                KaidoMeshBuilder.Interpolate(strip, d, out var p, out _, out var r, out _);
+                bool c = on(p + r * lat);
+                if (c && float.IsNaN(start)) start = k == 0 ? a : (prev + d) * 0.5f;
+                if (!c && !float.IsNaN(start)) { res.Add((start, (prev + d) * 0.5f)); start = float.NaN; }
+                prev = d;
+            }
+            if (!float.IsNaN(start)) res.Add((start, b));
+            return res;
+        }
+
+        /// <summary>範囲 open から範囲 cut を除く。</summary>
+        static List<(float a, float b)> Subtract(List<(float a, float b)> open, List<(float a, float b)> cut)
+        {
+            foreach (var (ca, cb) in cut)
+            {
+                var res = new List<(float a, float b)>();
+                foreach (var (a, b) in open)
+                {
+                    if (b <= ca || a >= cb) { res.Add((a, b)); continue; }
+                    if (a < ca) res.Add((a, ca));
+                    if (b > cb) res.Add((cb, b));
+                }
+                open = res;
+            }
+            return open;
+        }
+
+        /// <summary>
+        /// 欄干の線（区間 s の帯の横 lat）の範囲 open から、枝 3 本以上の交差点の口から外へ、ほかの枝の床版（車道＋層 0 の歩道。高さの差 1m 未満）の上に載る所を外す。
+        /// 鋭い角で隣の枝と床版が重なる所では、欄干は重なりを抜けた所（床版の外の縁）から立てる（相手の歩道・車道を横切らない）。
+        /// </summary>
+        static List<(float a, float b)> OffOtherDecks(KaidoNetwork net, int s, List<Sample> strip, float lat, List<(float a, float b)> open,
+            Dictionary<KaidoNetwork.Node, KaidoNodes.Geometry> geoms, float len)
+        {
+            foreach (bool end in new[] { false, true })
+            {
+                var g = JunctionAt(net, s, end, geoms, out float trim);
+                if (g == null) continue;
+                var bands = ArmDecks(net, g);
+                var own = g.approaches.Find(ap => ap.arm.spline == s && ap.arm.end == end);
+                // 口から外へ、相手の床版を抜けるまで
+                float mouth = end ? len - trim : trim, cut = mouth;
+                for (float x = 0f; x <= 60f; x += 0.1f)
+                {
+                    float d = mouth + (end ? -x : x);
+                    if (d < strip[0].distance || d > strip[strip.Count - 1].distance) break;
+                    KaidoMeshBuilder.Interpolate(strip, d, out var p, out _, out var r, out _);
+                    if (!OnArmDeck(p + r * lat, bands, own)) break;
+                    cut = d;
+                }
+                if (Mathf.Abs(cut - mouth) > 1e-3f) open = Subtract(open, new List<(float a, float b)> { (Mathf.Min(mouth, cut), Mathf.Max(mouth, cut)) });
+            }
+            return open;
         }
 
         /// <summary>
@@ -583,7 +700,9 @@ namespace KaidoTool.Editor
                     float to = strip[strip.Count - 1].distance;
                     KaidoMeshBuilder.ShiftSide = sgn;
                     // 欄干も柵なので、区間の柵と同じく横断歩道の歩く帯の所で切る（支柱が帯に立たない）
-                    foreach (var (fa, fb) in KaidoWalkBands.Open(net, KaidoWalkBands.OnStrip(strip, 0f), 0f, to))
+                    // 鋭い角では角の縁が隣の枝の床版の上に入る: 枝の床版に載る所には立てない（区間の欄干が重なりを抜けた所から立つ）
+                    var bands = ArmDecks(net, g);
+                    foreach (var (fa, fb) in Subtract(KaidoWalkBands.Open(net, KaidoWalkBands.OnStrip(strip, 0f), 0f, to), Covered(strip, 0f, 0f, to, q => OnArmDeck(q, bands, null, true))))
                     {
                         AddType(b, strip, fa, fb, 0f, sgn, rail, rsub, false, mats);
                         ColliderFor(rail, strip, fa, fb, 0f, sgn, false);
@@ -1128,9 +1247,11 @@ namespace KaidoTool.Editor
         // 相手側にも歩道があれば間の中間線で止め、外側の壁を作らず高さを平均にそろえる（2 本が 1 枚の島に見える）。
         // 急カーブの内側で折り返す分は、押し出したあとで輪を切り落とす（Unfold）。
 
-        /// <summary>歩道面の外縁の上限。w = 縁石の外からの幅、dy = 外縁の高さの補正、joined = 相手の歩道と突き合わせている、
-        /// road = 外縁が歩道の無い車道（交差点の面も）の縁まで届いている（その所は外縁に縁石を付ける。OuterCurbs）。</summary>
-        public struct Outer { public float w, dy; public bool joined, road; }
+        /// <summary>歩道面の外縁の上限。w = 縁石の外からの幅、dy = 外縁の高さの補正、joined = 相手の歩道と突き合わせている（中間線で分け合っている）、
+        /// step = 外縁の先の相手の歩道面の高さ − 自分の外縁の高さ（0 なら同じ高さで接する。負なら自分が高い: 外側の壁を相手の面の下まで下げる）、
+        /// road = 外縁が歩道の無い車道（交差点の面も）の縁まで届いている（その所は外縁に縁石を付ける。OuterCurbs）、
+        /// faced = 向かいの歩道が幅を決めている（突き合わせか、その先の元の幅へ戻す区間）。</summary>
+        public struct Outer { public float w, dy, step, pd; public bool joined, road, faced, self; }   // pd = 相手の足（相手の縁のいちばん近い点）の、帯に沿った距離
 
         static System.Func<float, Outer> walkOuter;
         static List<Edge> lastEdges;          // Build が最後に作った路面の縁（BuildNodes の角の歩道が使う）
@@ -1212,7 +1333,9 @@ namespace KaidoTool.Editor
         static System.Func<float, Vector2?> walkOuterXZ;   // 角の歩道: 外縁を 2 本の直線の歩道の外縁が交わる角まで伸ばす
         static System.Func<float, float> walkOuterDY;      // 角の歩道: 外縁の高さの補正（縁石の外から外縁へ比例してすりつける）
         const float SliverFill = 2f;   // 向かい合う歩道のすき間がこれ未満なら埋める (m)   // Build が歩道ごとに設定し、歩道面の押し出しだけが使う
-        const float Level = 1f;        // 高さがこれ以上違う路面の縁は相手にしない（立体交差の上下。KaidoRoadCover の ±1m と同じ）
+        const float Level = 1f;        // 歩道の無い路面の縁は、高さがこれ以上違えば相手にしない（KaidoRoadCover の ±1m と同じ）。向かい合う歩道は、高さの差がここまでなら両方が半分ずつ寄って同じ高さで接する
+        const float PreLevel = KaidoGradeSep.Clearance * 0.5f;   // 向かいの歩道を別の階とみなす高さの差（立体交差の上下。KaidoClearance と同じ）。ここまでは中間線で分け合い、Level を超える分は段にする
+        const float StepEps = 1e-3f;   // 段とみなさない高さの差 (m)
 
         /// <summary>路面の縁の線分。spline は区間番号、side は +1 右 / -1 左、d0/d1 はストリップ距離。</summary>
         struct Edge { public Vector3 a, b; public float d0, d1; public int spline, side; public bool walk; }
@@ -1285,6 +1408,9 @@ namespace KaidoTool.Editor
             const float Cell = 4f;
             readonly Dictionary<long, List<int>> cells = new Dictionary<long, List<int>>();
             public readonly Dictionary<int, List<int>> bySide = new Dictionary<int, List<int>>();   // 区間×左右 → 縁の番号
+            public readonly bool[] first, last;   // その縁が、区間×左右の縁の並びの最初・最後か（帯の端）
+            public readonly float[] sag;          // 線分の矢高（縁の点を通るなめらかな線が、線分の中ほどで線分から離れる量。曲がりの中心が進む向きの右なら正）
+            const float SagMaxTurn = 0.5f;        // これより大きく折れる所は曲線の分割ではなく角（rad）
             readonly int[] stamp; int tick;
             readonly List<int> found = new List<int>();
             static long Key(int x, int z) => ((long)x << 32) ^ (uint)z;
@@ -1308,6 +1434,39 @@ namespace KaidoTool.Editor
                     if (!bySide.TryGetValue(sk, out var s)) bySide[sk] = s = new List<int>();
                     s.Add(i);
                 }
+                first = new bool[edges.Count]; last = new bool[edges.Count];
+                foreach (var run in bySide.Values) if (run.Count > 0) { first[run[0]] = true; last[run[run.Count - 1]] = true; }
+                sag = new float[edges.Count];
+                foreach (var run in bySide.Values)
+                    for (int r = 0; r < run.Count; r++)
+                    {
+                        var e = edges[run[r]];
+                        Vector3 d = e.b - e.a; d.y = 0f;
+                        float len = d.magnitude;
+                        if (len < 1e-3f) continue;
+                        float Turn(int rr, bool before)   // となりの線分との折れ角（右が正）。つながっていない・つぶれた線分・角は 0
+                        {
+                            if (rr < 0 || rr >= run.Count) return 0f;
+                            var o = edges[run[rr]];
+                            if ((before ? o.b - e.a : o.a - e.b).sqrMagnitude > 1e-6f) return 0f;
+                            Vector3 d2 = o.b - o.a; d2.y = 0f;
+                            if (d2.sqrMagnitude < 1e-6f) return 0f;
+                            Vector3 p0 = before ? d2 : d, p1 = before ? d : d2;
+                            float a = Mathf.Atan2(p0.z * p1.x - p0.x * p1.z, p0.x * p1.x + p0.z * p1.z);
+                            return Mathf.Abs(a) > SagMaxTurn ? 0f : a;
+                        }
+                        sag[run[r]] = len * (Turn(r - 1, true) + Turn(r + 1, false)) / 16f;
+                    }
+            }
+            /// <summary>縁 i の線分の上の位置 t（0〜1）で、縁の点を通るなめらかな線が線分から離れている量。点 x から見て、線が線分より遠ければ正。</summary>
+            public float Sag(List<Edge> edges, int i, float t, Vector3 x)
+            {
+                float sg = sag[i];
+                if (sg == 0f) return 0f;
+                var e = edges[i];
+                Vector3 q = Vector3.Lerp(e.a, e.b, t), d = e.b - e.a;
+                float side = (x.x - q.x) * d.z - (x.z - q.z) * d.x;   // 進む向きの右が正
+                return (side >= 0f ? sg : -sg) * 4f * t * (1f - t);
             }
             /// <summary>点 p（XZ）から半径 r の正方形に掛かる縁の番号（小さい順・重複なし）。次に呼ぶまで有効。</summary>
             public List<int> Near(Vector3 p, float r)
@@ -1329,7 +1488,9 @@ namespace KaidoTool.Editor
         static System.Func<float, Outer> OuterLimit(KaidoNetwork net, List<Edge> edges, List<Sample> strip, int spline, int sgn, float root, float w, bool toRoad = false)
         {
             var grid = edgeGrids.GetValue(edges, l => new EdgeGrid(l));
-            // 同じ交差点に集まる区間（交差点の角は角の歩道が作るので、斜めに出会う相手の縁では止めない。上下線の対のように平行な相手では止める）
+            // 同じ交差点に集まる区間: 交差点の近くは角の歩道が受け持つので、交差点から、相手の縁が届かなくなる所までは相手にしない。
+            // その先でまた近づいた相手・一度も離れない相手（上下線の対のように並んで走る）・角の歩道が街区の角まで受け持てなかった相手（ShortPairs）は相手にする。
+            // 向きで分ける（斜めなら相手にしない）と、曲がった枝の途中や、ちょうど境目の向きの枝で、相手にする所としない所が入れ替わって外縁がギザギザになる
             var linked = new HashSet<int>();
             foreach (var node in net.nodes)
             {
@@ -1337,84 +1498,495 @@ namespace KaidoTool.Editor
                 foreach (var a in node.arms) if (a.spline == spline) { mine = true; break; }
                 if (mine) foreach (var a in node.arms) if (a.spline != spline) linked.Add(a.spline);
             }
+            // 区間の端が交差点（継ぎ目も）につながっているか。つながっていない端は行き止まり（その先に相手の歩道は無い）
+            var nodeEnds = new HashSet<int>();
+            foreach (var node in net.nodes) foreach (var a in node.arms) nodeEnds.Add(a.spline * 2 + (a.end ? 1 : 0));
+            // 相手を探す範囲: 中間線が「元の幅へ戻す区間」の終わり（w + SliverFill）にある相手の縁まで。これより狭いと、まっすぐ近づいてくる相手を
+            // 突き合わせの幅になってから初めて見つけて、外縁が一気に広がる
+            float reach = (w + SliverFill) * 2f + 0.18f;
+            var near = new List<int>(); var cands = new List<int>(); var holeEdges = new List<int>();
+            var rowLines = new Dictionary<float, (Vector3 p, Vector3 g, bool corner)>();   // 帯に沿った距離 → その行の付け根、行に直角な進む向き、自分の行との間が角か（At の 1 回の中で使い回す）
+            float sd0 = strip[0].distance, sd1 = strip[strip.Count - 1].distance;
+            // 決まった幅の外縁の列が折り返してできる輪（押し出しの Unfold が 1 点に寄せて角にする範囲。帯の距離）。輪は Unfold が受け持つ:
+            // 輪の中の行は自分の区間の縁・路面を相手にせず（押し出しの列が、ここで求めた列と同じ所で輪を閉じる）、端の切り口で閉じた輪をまたぐ同じ側の自分の縁は向かいの歩道として相手にしない。
+            // 輪の閉じない折り返し（並んで走る 2 本の足など）は、今まで通り中間線で分け合う。
+            // 向きと沿う距離だけで分けると、90°を超える曲がりの途中で相手にする行としない行が入れ替わり、中間線で詰めた行と決まった幅の行が混ざった列を
+            // Unfold が切って、両側の継ぎ目が合わなくなる
+            float wn = toRoad ? Mathf.Min(w, 2.5f) : w;   // 幅が自動なら、突き合わせない所の幅
+            // 鼻先（車道の縁で決めた丸い鼻先）の行も、輪の中の行と同じ: 自分の区間の縁を相手にせず、決まった幅
+            // （押し出しが、鼻先の中心より奥の列を、その列の輪の角か鼻先の中心に集める）
+            var noses = noseHalf >= 0f ? KaidoMeshBuilder.EdgeNoses(strip, sgn, noseHalf) : null;
+            bool InNose(float x)
+            {
+                if (noses != null) foreach (var q in noses) if (q.Has(x)) return true;
+                return false;
+            }
+            List<(float a, float b)> loopD = null, rootD = null;
+            void Loops()
+            {
+                loopD = new List<(float a, float b)>(); rootD = new List<(float a, float b)>();
+                var sd = new List<float>(strip.Count); foreach (var s in strip) sd.Add(s.distance);
+                var jd = KaidoMeshBuilder.JoinedDs(strip, sd, out _);
+                int mm = jd.Count;
+                if (mm < 3) return;
+                var col = new Vector3[mm]; var fw = new Vector3[mm];
+                for (int i = 0; i < mm; i++)
+                {
+                    KaidoMeshBuilder.Interpolate(strip, jd[i], out var pos, out fw[i], out var right, out _, sgn * root);
+                    col[i] = pos + right * (sgn * (0.18f + wn));
+                }
+                EndCuts(strip, jd, fw, sgn * root, out var farA, out var farB, out var nearA, out var nearB);
+                RoadEndCuts(col, fw, ref farA, ref farB, ref nearA, ref nearB);
+                var loops = new List<(float from, float to)>();
+                KaidoMeshBuilder.Unfold(col, fw, farA, farB, loops);
+                float D(float x) { int i = Mathf.Clamp(Mathf.FloorToInt(x), 0, mm - 2); return Mathf.Lerp(jd[i], jd[i + 1], x - i); }
+                foreach (var (from, to) in loops) loopD.Add((float.IsNegativeInfinity(from) ? float.MinValue : D(from), float.IsPositiveInfinity(to) ? float.MaxValue : D(to)));
+                // 付け根の列（縁石の外）の輪: 車道の縁そのものが折り返している所（道幅より急な曲がりの内側）
+                var rcol = new Vector3[mm];
+                for (int i = 0; i < mm; i++)
+                {
+                    KaidoMeshBuilder.Interpolate(strip, jd[i], out var pos, out _, out var right, out _, sgn * root);
+                    rcol[i] = pos + right * (sgn * 0.18f);
+                }
+                loops.Clear();
+                KaidoMeshBuilder.Unfold(rcol, fw, null, null, loops);
+                foreach (var (from, to) in loops) rootD.Add((D(from), D(to)));
+            }
+            // 付け根の列の輪の中: 付け根が車道の中にあって、沿道の面を持たない行
+            bool RootLoop(float x)
+            {
+                if (loopD == null) Loops();
+                foreach (var (a, b) in rootD) if (x > a + 1e-3f && x < b - 1e-3f) return true;
+                return false;
+            }
+            // 輪のすぐ外の行で、決まった幅の外縁が、自分の付け根より「折り返した先の自分の縁」に近い（輪の外でも 2 本の足の歩道が重なっている）輪は、
+            // 並んで走る 2 本の足の折り返し: 輪の中の行も中立軸で止める（輪を 1 点に寄せない。寄せる角は決まった幅の列どうしが交わる点で、足が並んで走る輪では
+            // その点が輪の中の行から何 m も離れ、輪の全部がその 1 点からの扇になる）。すき間も、ほかの区間の歩道と同じ決まりで埋める。
+            // 高さは見ない: 輪のすぐ外が別の階として重なる足でも、輪の中の作りは同じ（高さで決めると、坂の勾配で輪の作りが入れ替わる）。
+            // 角（輪の外で 2 本の足が開いていく）は、今まで通り輪を 1 点に寄せる
+            bool[] seamOf = null;
+            // 輪になった道: 自分の区間の縁を、行 x にいちばん近い周へ写す（沿う距離を 1 周の長さを法として測る）。
+            // 継ぎ目をまたいで並ぶ自分の縁は、帯の始まりからの距離では 1 周離れているが、同じ線の続き（となり）で、折り返した先の足ではない
+            float period = KaidoMeshBuilder.Period(strip);
+            Edge Own(Edge e, float x)
+            {
+                if (period <= 0f || e.spline != spline) return e;
+                float k = Mathf.Round((x - (e.d0 + e.d1) * 0.5f) / period) * period;
+                e.d0 += k; e.d1 += k;
+                return e;
+            }
+            bool OwnOverlap(float x)
+            {
+                KaidoMeshBuilder.Interpolate(strip, x, out var pos, out _, out var right, out _, sgn * root);
+                Vector3 n = right; n.y = 0f; n = n.normalized * sgn;
+                Vector3 B = pos + n * 0.18f, X = B + n * wn;
+                bool hit = false;
+                foreach (int ei in grid.Near(B, reach))
+                {
+                    var e = Own(edges[ei], x);
+                    if (hit || e.spline != spline || e.side != sgn) continue;
+                    Vector3 q = ClosestXZ(e.a, e.b, X, out float t);
+                    if (Mathf.Abs(Mathf.Lerp(e.d0, e.d1, t) - x) < (q - B).magnitude * 1.5f + 1f) continue;
+                    Vector3 v = q - X; v.y = 0f;
+                    hit = v.magnitude - 0.18f < wn;
+                }
+                return hit;
+            }
+            bool SeamAt(int i)
+            {
+                if (seamOf == null)
+                {
+                    var so = new bool[loopD.Count];
+                    for (int k = 0; k < loopD.Count; k++)
+                    {
+                        var (a, b) = loopD[k];
+                        if (a == float.MinValue || b == float.MaxValue) continue;   // 端の切り口で閉じた輪
+                        foreach (float e in new[] { a - SeamProbe, b + SeamProbe })
+                            if (!so[k] && e >= sd0 && e <= sd1 && !InLoop(e)) so[k] = OwnOverlap(e);
+                    }
+                    seamOf = so;
+                }
+                return seamOf[i];
+            }
+            bool SeamLoop(float x)
+            {
+                if (loopD == null) Loops();
+                for (int i = 0; i < loopD.Count; i++)
+                {
+                    var (a, b) = loopD[i];
+                    if (x > a + 1e-3f && x < b - 1e-3f && SeamAt(i)) return true;
+                }
+                return false;
+            }
+            // 自分の付け根の線（折れ線）の上の距離 d の所の矢高（点 x の側を正に）
+            int myKey = EdgeGrid.SideKey(spline, sgn);
+            float MySag(float d, Vector3 x)
+            {
+                if (!grid.bySide.TryGetValue(myKey, out var run)) return 0f;
+                foreach (int ei in run)
+                {
+                    var e = Own(edges[ei], d);
+                    float lo = Mathf.Min(e.d0, e.d1), hi = Mathf.Max(e.d0, e.d1);
+                    if (d < lo || d > hi || hi - lo < 1e-4f) continue;
+                    return grid.Sag(edges, ei, Mathf.InverseLerp(e.d0, e.d1, d), x);
+                }
+                return 0f;
+            }
+            bool InLoop(float x)
+            {
+                if (loopD == null) Loops();
+                foreach (var (a, b) in loopD) if (x > a + 1e-3f && x < b - 1e-3f) return true;
+                return false;
+            }
+            // 輪をまたぐか（x と y の間に輪がある）。end: 端の切り口で閉じた輪 / 列どうしが交わって閉じた輪（1 点に寄せる輪だけ。中立軸で止める輪は数えない）
+            bool Spans(float x, float y, bool end)
+            {
+                if (loopD == null) Loops();
+                float lo = Mathf.Min(x, y), hi = Mathf.Max(x, y);
+                for (int i = 0; i < loopD.Count; i++)
+                {
+                    var (a, b) = loopD[i];
+                    if ((a == float.MinValue || b == float.MaxValue) == end && hi > a + 1e-3f && lo < b - 1e-3f && (end || !SeamAt(i))) return true;
+                }
+                return false;
+            }
+            bool InReach(float d, int other)
+            {
+                KaidoMeshBuilder.Interpolate(strip, d, out var pos, out _, out var right, out _, sgn * root);
+                Vector3 n = right; n.y = 0f; n = n.normalized * sgn;
+                Vector3 B = pos + n * 0.18f;
+                foreach (int ei in grid.Near(B, reach))
+                {
+                    var e = edges[ei];
+                    if (e.spline != other) continue;
+                    Vector3 v = ClosestXZ(e.a, e.b, B, out _) - B; v.y = 0f;
+                    if (v.sqrMagnitude <= reach * reach) return true;
+                }
+                return false;
+            }
+            var owned = new Dictionary<int, List<(float lo, float hi)>>();   // 相手の区間 → 角の歩道の持ち分（相手にしない自分の距離の範囲）
+            List<(float lo, float hi)> Owned(int other)
+            {
+                if (owned.TryGetValue(other, out var res)) return res;
+                owned[other] = res = new List<(float lo, float hi)>();
+                if (ShortPairs != null && ShortPairs.Contains((spline, other))) return res;
+                foreach (var node in net.nodes)
+                {
+                    bool there = false;
+                    foreach (var a in node.arms) if (a.spline == other) { there = true; break; }
+                    if (!there) continue;
+                    foreach (var a in node.arms)
+                    {
+                        if (a.spline != spline) continue;
+                        float from = a.end ? sd1 : sd0, dir = a.end ? -1f : 1f;
+                        for (float t = 0f; t <= sd1 - sd0 + 1e-3f; t += 1f)
+                        {
+                            if (InReach(from + dir * t, other)) continue;
+                            res.Add(a.end ? (from - t, float.MaxValue) : (float.MinValue, from + t));
+                            break;
+                        }
+                    }
+                }
+                return res;
+            }
+            foreach (int other in linked) Owned(other);   // At の中（縁の格子を引いている途中）で作ると、格子の結果を使い回す一覧を壊す
+            bool CornerOwns(int other, float d)
+            {
+                if (!owned.TryGetValue(other, out var l)) return false;
+                foreach (var (lo, hi) in l) if (d >= lo && d <= hi) return true;
+                return false;
+            }
             Outer At(float d)
             {
                 var res = new Outer { w = w };
-                KaidoMeshBuilder.Interpolate(strip, d, out var pos, out var fwd, out var right, out _);
+                // 輪の中の行: 自分の区間の縁と路面は相手にしない（輪の向こうの足。押し出しの Unfold が輪を 1 点に寄せる）。ほかの区間の歩道・車道は今まで通り
+                // （区間の始まりの行の間の数 cm の小さな輪でも、向かいの歩道との突き合わせは変わらない）
+                bool inLoop = InNose(d) || (InLoop(d) && !SeamLoop(d));
+                KaidoMeshBuilder.Interpolate(strip, d, out var pos, out var fwd, out var right, out _, sgn * root);   // 車道の縁の折れ線の上（押し出しの付け根と同じ所・同じ高さ）
                 Vector3 n = right; n.y = 0f; n = n.normalized * sgn;
                 Vector3 f2 = fwd; f2.y = 0f; f2.Normalize();
-                Vector3 B = pos + n * (root + 0.18f);   // 縁石の外（歩道面の付け根）
-                // ほかの路面の縁: 前方 60° の範囲で最も近い所
-                float best = float.MaxValue; Edge be = default; Vector3 bq = default;
-                foreach (int ei in grid.Near(B, w * 2f + 0.18f + SliverFill))
+                Vector3 B = pos + n * 0.18f;   // 縁石の外（歩道面の付け根）
+                // 付け根の列の輪の中（車道の縁そのものが折り返した所）: 付け根が車道の中にあるので幅 0（断面の点は全部、付け根の輪の角に寄る）。
+                // 輪を 1 点に寄せる所（inLoop）は今まで通り
+                if (!inLoop && RootLoop(d)) { res.w = 0f; res.faced = true; return res; }
+                float mySag = MySag(d, B + n);
+                bool seamRow = SeamLoop(d);   // 継ぎ目の輪の中の行（中立軸で止める輪）
+                // 歩道の無い路面の縁: 前方 60° の範囲で最も近い所（高さの差が Level まで）。
+                // 向かいの歩道の候補: 近くにある歩道つきの縁の、区間×左右の全部（高さの差が、別の階とみなす PreLevel まで）。相手にするかどうかは、
+                // 下の中間線が届くかどうかだけで決める。いちばん近い所の向き（前方 60°）で決めると、曲がった道・行き止まりの角の手前で、
+                // 相手にする行としない行が入れ替わって外縁がのこぎりの歯になる
+                float best = float.MaxValue;
+                near.Clear(); cands.Clear(); rowLines.Clear();
+                foreach (int ei in grid.Near(B, reach))
                 {
-                    var e = edges[ei];
-                    if (linked.Contains(e.spline))
-                    {
-                        Vector3 ed = e.b - e.a; ed.y = 0f;
-                        if (ed.sqrMagnitude > 1e-6f && Mathf.Abs(Vector3.Dot(ed.normalized, f2)) < 0.866f) continue;
-                    }
+                    var e = Own(edges[ei], d);
+                    if (linked.Contains(e.spline) && CornerOwns(e.spline, d)) continue;
+                    if (inLoop && e.spline == spline) continue;
+                    near.Add(ei);
                     Vector3 q = ClosestXZ(e.a, e.b, B, out float t);
-                    if (Mathf.Abs(q.y - B.y) > Level) continue;
+                    float dh = Mathf.Abs(q.y - B.y);
+                    if (e.walk)
+                    {
+                        int key = EdgeGrid.SideKey(e.spline, e.side);
+                        if (dh <= PreLevel && !cands.Contains(key)) cands.Add(key);
+                        continue;
+                    }
+                    if (dh > Level) continue;
                     Vector3 v = q - B; v.y = 0f;
                     float dist = v.magnitude;
-                    if (dist >= best || dist > w * 2f + 0.18f + SliverFill) continue;
+                    if (dist >= best) continue;
                     if (Vector3.Dot(v, n) < dist * 0.5f) continue;
                     if (e.spline == spline)
                     {
                         // 同じ区間: 沿って行く距離が直線距離よりずっと長い所（折り返した先・次の曲がり）だけ
                         float dq = Mathf.Lerp(e.d0, e.d1, t);
                         if (Mathf.Abs(dq - d) < dist * 1.5f + 1f) continue;
+                        // かつ、向きが 90° 以上変わった先だけ。同じ曲がりの少し先（最小半径の円弧の内側では、沿う距離が直線距離の 2 倍を超える）は折り返しではない
+                        if (Vector3.Dot((e.b - e.a) * Mathf.Sign(e.d1 - e.d0), f2) > 0f) continue;
+                        if (e.side == sgn && Spans(d, dq, true)) continue;   // 端の切り口で閉じた輪をまたぐ自分の縁（切り口に縁石を置く）
                     }
-                    best = dist; be = e; bq = q;
+                    best = dist;
                 }
+                // 相手の歩道: 横方向の線の上で、自分の付け根と相手の付け根（相手の縁＋縁石）から等距離の点（中間線）を探す。
+                // 最短距離の半分を使うと、斜めに向かい合う所で中間線からずれて隙間が出る。
+                // 高さの差は、中間線の点から両方の縁へ下ろした足（自分の付け根と、相手の縁のいちばん近い点）で測る。どちらの歩道から見てもほぼ同じ 2 点なので、
+                // 両側が同じ幅・同じ高さ・同じ段になる。自分の付け根からいちばん近い相手の縁の高さで決めると、斜めに開く坂の 2 本では見る所が両側で違う。
+                // 相手の縁を高さで切って距離を測るのも同じ（切れ目までの距離になって中間線がずれる）なので、距離は PreLevel までの縁で測る。
+                // kind: 中間線の点から相手の縁へ下ろした足が、0 歩道のある縁の途中、1 行き止まりの端（その先に相手の歩道は無い。高さの差が PreLevel になって
+                //       別の階へ離れていく所も同じ）、2 歩道の無い縁
+                bool across = false;   // Other が選んだ縁が、列どうしが交わって閉じた輪の向こうの自分の足か
+                bool nodeEnd = false;  // Other が選んだ足が、交差点につながる端の点か（その先は交差点の面と角の歩道。縁の一覧には無い）
+                float otherD = 0f;     // Other が選んだ縁の足の、帯に沿った距離
+                // 縁 e の上で X にいちばん近い点。相手の縁は、高さの差が PreLevel 以内の部分だけが縁（その先は別の階）: いちばん近い点が外れていれば、
+                // 縁の中で PreLevel ちょうどになる点までを見る（clip）。その点は行き止まりの端と同じ（kind 1: 相手の歩道はそこで終わっている）。
+                // 線分ごと外すと、相手の縁が頂点の所で切れたことになり、行が進むたびに切れ目が頂点から頂点へ跳ぶ。切れ目までの距離で中間線を決めて突き合わせる
+                // （端とみなさない）と、切れ目が遠ざかるにつれて中間線が相手の側へずれ、歩道が決まった幅を超えて相手の階の下（上）へ張り出す
+                bool Reach(Edge e, Vector3 X, out Vector3 q, out float t, out bool clip)
+                {
+                    q = ClosestXZ(e.a, e.b, X, out t); clip = false;
+                    if (Mathf.Abs(q.y - X.y) <= PreLevel) return true;
+                    float ya = e.a.y - X.y, yb = e.b.y - X.y, lim = PreLevel - 1e-3f;
+                    if (Mathf.Abs(yb - ya) < 1e-6f) return false;
+                    float t0 = (-lim - ya) / (yb - ya), t1 = (lim - ya) / (yb - ya);
+                    if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+                    t0 = Mathf.Max(t0, 0f); t1 = Mathf.Min(t1, 1f);
+                    if (t0 > t1) return false;
+                    t = Mathf.Clamp(t, t0, t1);
+                    q = Vector3.Lerp(e.a, e.b, t); clip = true;
+                    return true;
+                }
+                // 同じ側の自分の縁 e から出る行が、自分の行と X の手前で交わっているか（X が、e の自分に近い側の端から出る行の線を越えている）。
+                // 相手になるのは、2 本の行が交わる所が決まった幅より先（すき間を埋める所: 行は、付け根の線の中立軸 = 行どうしが交わる点で止まる）か、
+                // 継ぎ目の輪の中（並んで走る 2 本の足の折り返し。輪の中の行も中立軸で止める）だけ。
+                // 決まった幅より手前で交わるのは、決まった幅の外縁の列が折り返す所（輪）: 相手にしない（折り返した分は、押し出しの Unfold が列ごとに切って
+                // 輪の角に寄せる。面の広がりは同じ）。輪の中の行と、中立軸で止めた行を同じ輪に混ぜると、列の輪を切る所が行ごとに変わって外縁に歯ができる。
+                // 沿う距離だけで「となり」を外すと、角のそばの行だけ本当の相手が見えず、中立軸を越えて向こうの面に重なる
+                bool Crossed(Edge e, Vector3 X)
+                {
+                    float lo = Mathf.Min(e.d0, e.d1), hi = Mathf.Max(e.d0, e.d1);
+                    if (d >= lo - 1e-3f && d <= hi + 1e-3f) return false;   // 自分の付け根のある線分
+                    float dn = d < lo ? lo : hi;
+                    if (!rowLines.TryGetValue(dn, out var rl))
+                    {
+                        KaidoMeshBuilder.Interpolate(strip, dn, out var p2, out var fw2, out var r2, out _, sgn * root);
+                        Vector3 n2 = r2; n2.y = 0f; n2.Normalize();
+                        Vector3 g = fw2; g.y = 0f; g -= n2 * Vector3.Dot(g, n2);
+                        g = g.sqrMagnitude > 1e-8f ? g.normalized : Vector3.zero;
+                        // 自分の行が相手の行の線を越える所（付け根から sAdm）
+                        bool corner = seamRow;
+                        if (!corner)
+                        {
+                            float sgD = Mathf.Sign(dn - d);
+                            Vector3 ubC = B - p2; ubC.y = 0f;
+                            float cA = sgD * Vector3.Dot(ubC, g), cB = sgD * Vector3.Dot(n, g);
+                            corner = cA <= 0f && cB > 1e-6f && -cA / cB >= wn - 0.01f;
+                        }
+                        rowLines[dn] = rl = (p2, g, corner);
+                    }
+                    if (!rl.corner) return false;
+                    Vector3 u = X - rl.p; u.y = 0f;
+                    return Mathf.Sign(dn - d) * Vector3.Dot(u, rl.g) > 1e-3f;
+                }
+                float Other(int key, Vector3 X, out Vector3 at, out int kind)
+                {
+                    float m = float.MaxValue; at = X; kind = 0; across = false;
+                    foreach (int ei in near)   // 中間線は w + SliverFill までしか探さないので、付け根から reach より遠い縁は関係しない
+                    {
+                        var e = Own(edges[ei], d);
+                        if (EdgeGrid.SideKey(e.spline, e.side) != key) continue;
+                        if (!Reach(e, X, out Vector3 q, out float t, out bool clip)) continue;
+                        Vector3 v = q - X; v.y = 0f;
+                        float dist = v.magnitude;
+                        // 同じ区間: 沿って行く距離が直線距離よりずっと長い所だけ（となりの縁は、行どうしが交わった先だけ相手: 上の Crossed）。
+                        // 同じ側の自分の縁（折り返した先の足・同じ曲がりの先）は、向きを問わず相手: 行は、自分の縁のどこかが付け根と同じ近さになる所（付け根の線の中立軸。
+                        // 向かいの足との中間線・曲がりの中心）で止まる。距離は、縁の点を通るなめらかな線まで（折れ線の弦は線より内側を通るので、弦までの距離だと
+                        // 曲がりの中心の手前で止まって、中心に穴が残る）。反対の側の縁は、今まで通り向きが 90° 以上変わった先だけ
+                        bool mine = e.spline == spline && e.side == sgn;
+                        if (e.spline == spline)
+                        {
+                            if (Mathf.Abs(Mathf.Lerp(e.d0, e.d1, t) - d) < (q - B).magnitude * 1.5f + 1f && !(mine && Crossed(e, X))) continue;
+                            if (!mine && Vector3.Dot((e.b - e.a) * Mathf.Sign(e.d1 - e.d0), f2) > 0f) continue;
+                        }
+                        if (mine) dist += grid.Sag(edges, ei, t, X) - mySag;
+                        // 輪をまたぐ自分の縁: 端の切り口で閉じた輪なら相手にしない（切り口の先の行が、輪の中の足の端の角を相手にして細らないように。切り口には縁石を置く）。
+                        // 列どうしが交わって閉じた輪なら、歩道どうしが重なる分だけ分け合う（下の across）
+                        bool acrossE = false;
+                        if (e.spline == spline && e.side == sgn)
+                        {
+                            float dq2 = Mathf.Lerp(e.d0, e.d1, t);
+                            if (Spans(d, dq2, true)) continue;
+                            acrossE = Spans(d, dq2, false);
+                        }
+                        if (RoadSide(e, q, B)) continue;   // 相手の縁の車道の側から見ている（間に相手の車道がある）
+                        if (dist < m) across = acrossE;
+                        if (dist >= m) continue;
+                        m = dist; at = q; otherD = Mathf.Lerp(e.d0, e.d1, t);
+                        bool endA = t <= 1e-3f && grid.first[ei], endB = t >= 1f - 1e-3f && grid.last[ei];
+                        kind = !e.walk ? 2 : clip ? 1
+                            : (endA && !nodeEnds.Contains(e.spline * 2)) || (endB && !nodeEnds.Contains(e.spline * 2 + 1)) ? 1 : 0;
+                        nodeEnd = kind == 0 && (endA || endB);
+                    }
+                    return m - 0.18f;
+                }
+                // 点 X が、向かい合う自分の縁の間にあるか: X から同じ側の自分の縁へ下ろした垂線の足（すき間を埋める幅の範囲にある物）の向きの広がり (°)。
+                // 自分の付け根の向きを 0° として左右に測る。
+                // 点で決める: 行と相手の縁の組ごとに向きで決めると、曲がりの頂点の行だけ相手が見つからず（両側の足がどちらもちょうど 90°）、直角の曲がりの
+                // 入口と出口の行だけ曲がりの反対の端を「向かい合う足」に数える。垂線の足だけを数える: 近くにあるだけの縁（曲がりの先のまっすぐな所）を数えると、
+                // 見る範囲を広げるほど広がりが増える。曲がりの中心からは曲がりの縁の全部が足（広がり = 曲がった角度）、2 本の足の間からは両側の足（180°）
+                float Gap(Vector3 X)
+                {
+                    Vector3 u = B - X; u.y = 0f;
+                    float du = u.magnitude;
+                    if (du < 1e-3f) return 0f;
+                    float lo = 0f, hi = 0f;
+                    float range = 2f * (w + SliverFill + 0.18f) - (du + 0.18f);   // 向かい合う相手が、探す範囲の終わりにあるときの距離まで
+                    foreach (int ei in near)
+                    {
+                        var e = edges[ei];
+                        if (e.spline != spline || e.side != sgn) continue;
+                        if (!Reach(e, X, out Vector3 q, out _, out _)) continue;
+                        Vector3 v = q - X; v.y = 0f;
+                        float dist = v.magnitude;
+                        if (dist > range || dist < 1e-4f) continue;
+                        Vector3 te = e.b - e.a; te.y = 0f;
+                        if (Mathf.Abs(Vector3.Dot(v, te)) > 0.17f * dist * te.magnitude) continue;   // 端がいちばん近いだけ（垂線の足ではない）
+                        if (RoadSide(e, q, B)) continue;
+                        float ang = Vector3.SignedAngle(u, v, Vector3.up);
+                        if (ang < lo) lo = ang;
+                        if (ang > hi) hi = ang;
+                    }
+                    return hi - lo;
+                }
+                // すき間に残す穴に、この行が入る所（付け根から wF〜s の間。入らなければ s）。
+                // 穴 = 同じ階のどの縁（縁石の外）からも T = wF + f 以上離れた点の集まりを、半径 f だけ太らせた所（すき間の「開き」: 幅 2f より細い所は消え、
+                // 残る所は元の形のまま、端は半径 f の丸になる）。行ごとの中間線までの距離だけで幅を決める（すき間が広がるにつれて元の幅へなめらかに戻す）と、
+                // すき間の半分が wF + f をわずかに超えた所に、いくらでも細い穴が残る（並んで走る 2 本の間の細い溝・曲がりの中心の数 cm の穴）。
+                // 点は世界に固定した格子（HoleGrid）の上で調べる: 同じ所に集まる行・向かい合う 2 本の歩道が、同じ点を見て同じ答えになる
+                // （行ごとの距離で決めると、数 cm の誤差で、埋める行と埋めない行が入り混じる）。格子の点 g が縁から c 離れていれば、g から c - T 以内の点も
+                // 穴の元なので、g のまわりは半径 f + (c - T) まで穴（格子の目より先は、となりの点が受け持つ）
+                float Hole(float wF, float s, float f)
+                {
+                    float T = wF + f, rMax = f + HoleGrid, best = s;
+                    // 縁は、行ごとに外した物（輪の中の行の自分の区間・角の歩道が受け持つ区間）も入れる: 点で決まる値にする
+                    holeEdges.Clear();
+                    foreach (int ei in grid.Near(B, reach)) holeEdges.Add(ei);
+                    Vector3 p0 = B + n * wF, p1 = B + n * s;
+                    int x0 = Mathf.FloorToInt((Mathf.Min(p0.x, p1.x) - rMax) / HoleGrid), x1 = Mathf.CeilToInt((Mathf.Max(p0.x, p1.x) + rMax) / HoleGrid);
+                    int z0 = Mathf.FloorToInt((Mathf.Min(p0.z, p1.z) - rMax) / HoleGrid), z1 = Mathf.CeilToInt((Mathf.Max(p0.z, p1.z) + rMax) / HoleGrid);
+                    for (int ix = x0; ix <= x1; ix++)
+                        for (int iz = z0; iz <= z1; iz++)
+                        {
+                            var g = new Vector3(ix * HoleGrid, B.y, iz * HoleGrid);
+                            float ux = g.x - B.x, uz = g.z - B.z;
+                            float a = ux * n.x + uz * n.z, b2 = ux * ux + uz * uz - a * a;
+                            if (b2 >= rMax * rMax || a - Mathf.Sqrt(rMax * rMax - b2) >= best) continue;   // いちばん大きい半径でも、今の答えより手前では入らない
+                            float c = float.MaxValue;
+                            foreach (int ei in holeEdges)
+                            {
+                                if (!Reach(edges[ei], g, out Vector3 q, out _, out _)) continue;
+                                float dx = q.x - g.x, dz = q.z - g.z;
+                                c = Mathf.Min(c, Mathf.Sqrt(dx * dx + dz * dz) - 0.18f);
+                                if (c < T) break;
+                            }
+                            if (c < T) continue;
+                            float r = f + Mathf.Min(c - T, HoleGrid);
+                            if (b2 >= r * r) continue;
+                            best = Mathf.Min(best, Mathf.Max(wF, a - Mathf.Sqrt(r * r - b2)));
+                            if (best <= wF) return wF;   // これより手前にはならない
+                        }
+                    return best;
+                }
+                // 候補のうち、中間線がいちばん手前にある物が相手
+                float sBest = float.MaxValue; Vector3 atBest = default; int kindBest = 0; bool selfBest = false, endBest = false; float pdBest = 0f, kfBest = 1f;
+                foreach (int key in cands)
+                {
+                    float hi = w + SliverFill;
+                    if (Other(key, B + n * hi, out _, out _) > hi) continue;
+                    float lo = 0f;
+                    for (int it = 0; it < 14; it++)
+                    {
+                        float mid = (lo + hi) * 0.5f;
+                        if (Other(key, B + n * mid, out _, out _) > mid) lo = mid; else hi = mid;
+                    }
+                    float sk = hi;   // 条件が成り立つ側の端（Other は、となりの縁を相手にし始める所で飛ぶ。中点で読むと、飛ぶ前の遠い縁を相手として読むことがある）
+                    Other(key, B + n * sk, out var at, out int kind);
+                    float atD = otherD; bool atEnd = nodeEnd;
+                    if (kind == 2 || Mathf.Abs(at.y - B.y) > PreLevel) continue;   // 足が歩道の無い縁: 向かいに歩道は無い（下の「歩道の無い路面」が止める）
+                    // 輪の向こうの自分の足: 決まった幅の歩道どうしが重なる所だけ中間線で分け合う。すき間は埋めない（輪を切った角から外縁が自然に開く。
+                    // 埋めると、輪の外の行の外縁が決まった幅の列から外れ、押し出しの列が輪を閉じる所が変わって継ぎ目が合わなくなる）
+                    if (across && sk >= wn) continue;
+                    // 同じ側の自分の縁: 重なる分（決まった幅より手前の中立軸）は分け合う。すき間を埋めるのは、中立軸の点が向かい合う自分の縁の間にあるときだけ
+                    // （同じ曲がりの少し先・手前がいちばん近いだけの所は埋めない）。向かい合いの度合い kf を、埋める幅と、埋める限界に掛ける:
+                    // 0 か 1 かで決めると、直角に近い曲がりで、広がりの見積もりの数° の差で埋める行と埋めない行が入れ替わる。
+                    // 埋めるかどうか・どこまで埋めるかは、下の Hole（すき間の開き）が点で決める
+                    float kf = 1f;
+                    if (key == myKey && sk >= wn && kind != 1)
+                    {
+                        kf = Mathf.Clamp01((Gap(B + n * sk) - FaceFrom) / (FaceFull - FaceFrom));
+                        if (kf <= 0f) continue;               // 向かい合う自分の縁が無い: すき間を埋めない
+                    }
+                    if (sk < sBest) { sBest = sk; atBest = at; kindBest = kind; selfBest = key == myKey; pdBest = atD; kfBest = kf; endBest = atEnd; }
+                }
+                if (sBest < best)   // 歩道の無い路面の縁のほうが手前にあれば、そちらで止める
+                {
+                    float s = sBest, delta = atBest.y - B.y;
+                    // 高さ: 両方が半分ずつ寄って同じ高さで接する。寄るのは Level の半分まで。それを超える分は段（高い側が壁を下げる）。
+                    // 差が Level を超えたら相手にしない、とすると、その境目で両方の歩道が元の幅の板に戻って重なる
+                    float half = Mathf.Clamp(delta * 0.5f, -Level * 0.5f, Level * 0.5f);
+                    // 幅: 中間線が決まった幅より手前なら中間線まで（突き合わせ）。その先のすき間は、細い所（幅 SliverFill 未満）だけ中間線まで埋めて突き合わせ、
+                    // 残す穴の中へは入らない（Hole）。同じ側の自分の縁は、向かい合いの度合い（kfBest）の分だけ埋める。
+                    // 高さの寄せと段は、中間線までの距離に合わせて元へなめらかに戻す（突き合わせを終えた所で一気に戻すと、高さの違う 2 本ではそこが崖になる）
+                    float wF = wn + (w - wn) * kfBest, fill = SliverFill * 0.5f * kfBest;
+                    // 行き止まりの端の先: 相手の歩道はそこで終わっているので、広げない・突き合わせない。相手の端の角との中間線までにするだけ
+                    // （角の手前から外縁がなめらかに寄っていき、相手の歩道が始まる所で中間線につながる）
+                    if (kindBest == 1) res.w = Mathf.Min(w, Mathf.Max(0f, s));
+                    else if (s <= wF) { res.w = Mathf.Max(0f, s); res.joined = true; }
+                    else
+                    {
+                        // 中間線が、埋める限界より HoleTrust 以上先: 自分の行の上に穴の元がある（調べるまでもなく決まった幅）
+                        float t = s >= wF + fill + HoleTrust ? wF : Hole(wF, s, fill);
+                        if (t >= s - 1e-3f) { res.w = s; res.joined = true; } else res.w = t;
+                    }
+                    float k = res.joined || s <= wF + fill ? 1f : fill > 1e-6f ? Mathf.Clamp01((wF + 2f * fill - s) / fill) : 0f;
+                    res.dy = half * k; res.step = (delta - 2f * half) * k; res.faced = true; res.self = selfBest; res.pd = pdBest;
+                    // 相手の縁が交差点の切り口で終わった先: その先の車道は交差点の面（縁の一覧には無い）。外縁は交差点の面の手前まで
+                    // （端の点との中間線のままだと交差点の面の上に出て、KaidoRoadCover が切った残りが車道の縁に沿って残る）
+                    if (endBest && Cover != null && res.w > 0f) res.w = Mathf.Min(res.w, Cover.Reach(B, n, res.w));
+                }
+                // 幅が自動（分離帯）: 向かいと突き合わせる行も、横向きの先の車道には載らない（上下線が重なって分離帯の幅が 0 の所で、
+                // 向かいの縁の当たり外れで中間線が 1 行だけ先へ飛んでも、向かいの車線の上へ出ない）
+                if (res.joined && toRoad && Cover != null && !inLoop) res.w = Mathf.Min(res.w, Cover.ReachPast(B, n, res.w));
+                if (res.joined) return res;
                 float roadAt = float.MaxValue;   // 外縁の先の歩道の無い車道の縁
-                if (best < float.MaxValue && !be.walk)
+                if (best < float.MaxValue)
                 {
                     roadAt = best;
                     if (best < res.w) res.w = best;   // 歩道の無い路面: その縁まで
                 }
-                else if (best < float.MaxValue)
-                {
-                    // 相手の歩道: 横方向の線の上で、自分の付け根と相手の付け根（相手の縁＋縁石）から等距離の点（中間線）を探す。
-                    // 最短距離の半分を使うと、斜めに向かい合う所で中間線からずれて隙間が出る
-                    float Other(Vector3 X, out Vector3 at)
-                    {
-                        float m = float.MaxValue; at = X;
-                        foreach (int ei in grid.bySide.TryGetValue(EdgeGrid.SideKey(be.spline, be.side), out var mine) ? mine : noEdges)
-                        {
-                            var e = edges[ei];
-                            Vector3 q = ClosestXZ(e.a, e.b, X, out float t);
-                            if (Mathf.Abs(q.y - X.y) > Level) continue;
-                            Vector3 v = q - X; v.y = 0f;
-                            float dist = v.magnitude;
-                            if (e.spline == spline && Mathf.Abs(Mathf.Lerp(e.d0, e.d1, t) - d) < (q - B).magnitude * 1.5f + 1f) continue;
-                            if (dist < m) { m = dist; at = q; }
-                        }
-                        return m - 0.18f;
-                    }
-                    float hi = w + SliverFill;
-                    if (Other(B + n * hi, out _) <= hi)
-                    {
-                        float lo = 0f;
-                        for (int it = 0; it < 14; it++)
-                        {
-                            float mid = (lo + hi) * 0.5f;
-                            if (Other(B + n * mid, out _) > mid) lo = mid; else hi = mid;
-                        }
-                        float s = (lo + hi) * 0.5f;
-                        Other(B + n * s, out var at);
-                        float dy = (at.y - B.y) * 0.5f;
-                        // 中間線が歩道幅＋半分のすき間以内なら中間線まで（突き合わせ）。その先は元の幅へなめらかに戻す
-                        float fill = SliverFill * 0.5f;
-                        if (s <= w + fill) { res.w = Mathf.Max(0f, s); res.joined = true; res.dy = dy; }
-                        else if (s < w + 2f * fill) res.w = w + (w + 2f * fill - s);
-                        if (res.joined) return res;
-                    }
-                }
                 // 幅が自動で向かいの歩道と突き合わせない所は、横向きの先の車道（交差点の面も含む。縁石より狭い分離帯の先の車道も）の手前まで。
                 // 区間の縁だけを見ると、相手の区間が交差点の手前で切れている所や、相手の縁が縁石の内側にある所で 2.5m の歩道が相手の車道に乗る
-                if (toRoad && Cover != null)
+                if (inLoop) { if (!res.faced) res.w = Mathf.Min(res.w, wn); }   // 輪の中: 決まった幅まで（自分の区間の路面で止めない）
+                else if (toRoad && Cover != null)
                 {
                     float cap = Mathf.Min(res.w, 2.5f);   // 2.5m: 突き合わせない自動の幅の上限（呼び出し側でも詰める）
                     // 付け根が舗装の上にある所（分離帯の切れ目の舗装・交差点の面の上に出た分離帯の端）は、その舗装を越えた先の車道まで。
@@ -1431,9 +2003,197 @@ namespace KaidoTool.Editor
             return d =>
             {
                 Outer a = At(d - 1f), c = At(d), e = At(d + 1f);
-                if (a.w < c.w && !c.joined) { c.w = a.w; c.road = a.road; }
-                if (e.w < c.w && !c.joined) { c.w = e.w; c.road = e.road; }
+                // 向かいの歩道が幅を決めている所（突き合わせ・その先の元の幅へ戻す区間）には掛けない: 中間線から決まるなめらかな線なので当たり外れが無く、
+                // 掛けると、突き合わせを終えた直後に 1m 先の幅まで一気に戻って外縁に切り欠きができる
+                // となりが向かいの歩道で決まった幅なら写さない（歩道の無い路面で止めた行どうしだけ。写すと、相手にし始める所の手前 1m が先の幅まで細くなって、
+                // 相手にし始めた所で元に戻る = 外縁に歯ができる）
+                if (a.w < c.w && !c.faced && !a.faced) { c.w = a.w; c.road = a.road; }
+                if (e.w < c.w && !c.faced && !e.faced) { c.w = e.w; c.road = e.road; }
                 return c;
+            };
+        }
+
+        /// <summary>外縁の高さが、外縁の線に沿って変わってよい勾配（1m あたり m）。付け根の線（車道の縁）がもっと急な所は、付け根の勾配の OuterSteep 倍まで。</summary>
+        const float OuterSlope = 0.5f, OuterSteep = 2f;
+        /// <summary>向かい合いの度合い（OuterLimit の Gap）: 垂線の足の向きの広がりがこの角度 (°) で 0、この角度で 1。直角の曲がりは埋めず、折り返しは埋める。</summary>
+        const float FaceFrom = 95f, FaceFull = 115f;
+        /// <summary>すき間に残す穴（OuterLimit の Hole）を調べる格子の目 (m)。中間線が、埋める限界よりこれ以上先なら調べない距離 (m。格子の目より大きく)。</summary>
+        const float HoleGrid = 0.2f, HoleTrust = 0.25f;
+        /// <summary>折り返した自分の列との継ぎ目: 同じ点とみなす距離 (m)、輪のすぐ外の行を見る距離 (m)、行きと帰りの高さを寄せ合う回数。</summary>
+        const float SeamNear = 0.1f, SeamProbe = 0.5f;
+        const int SeamIters = 24;
+        /// <summary>継ぎ目の点を通る列の見分け: 外縁の線に沿ってこれ以内は同じ列 (m)。段とみなさない高さの差 (m)。</summary>
+        const float SeamPass = 0.3f, SeamSnap = 0.005f;
+
+        /// <summary>
+        /// 歩道面の外縁の高さを、外縁の線に沿ってなだらかにする（同じ点は同じ高さ）。raw = 外縁の上限（OuterLimit）、[from, to] = この歩道を作る範囲、
+        /// lat = 付け根の線の横位置、w = 決まった幅。
+        /// 急カーブの内側では外縁が 1 点の近くに集まる（扇）。行ごとの高さ（自分の付け根の高さ＋向かいとの平均への補正）をそのまま使うと、その 1 点に行の数だけ
+        /// 高さが積み重なって、行と行の間が刃のような段になる（坂のヘアピンの内側: 付け根は曲がりの間に 1m 以上登るのに、外縁は進まない）。
+        /// 規則は 1 つ: 外縁の高さは、外縁の線（押し出しと同じ決まりで輪を切った列）に沿って 1m あたり OuterSlope までしか変わらない。
+        /// 上からの包絡と下からの包絡の中間を取るので、もとから収まっている所は変わらず、集まった所は 1 つの高さ（そこに重なっていた高さの幅の中間）になって、
+        /// 歩道の横断がそこへ傾く。向かいの歩道面の高さ（自分の外縁＋段）にも同じ規則を掛ける: 向かい合う 2 本が同じ答えになり、段（壁）は扇の所で 0 から
+        /// なだらかに立ち上がる。
+        /// 動かさない所: 範囲の端（角の歩道・となりの歩道が同じ値で続く）と、外縁が車道に接する行（車道の高さで決まる）。ほかの行は、そこから届く高さに収める。
+        /// </summary>
+        static System.Func<float, Outer> LevelOuter(System.Func<float, Outer> raw, List<Sample> strip, float lat, int sgn, float w, float from, float to)
+        {
+            if (raw == null || strip == null || strip.Count < 2 || to - from < 0.05f) return raw;
+            var memo = new Dictionary<float, Outer>();
+            Outer Raw(float d) { if (!memo.TryGetValue(d, out var o)) memo[d] = o = raw(d); return o; }
+            float[] D = null, Yh = null, Oh = null; bool[] moved = null;
+            void Table()
+            {
+                var ds = new List<float> { from };
+                foreach (var s in strip) if (s.distance > from + 0.05f && s.distance < to - 0.05f) ds.Add(s.distance);
+                ds.Add(to);
+                int own = ds.Count;
+                ds = KaidoMeshBuilder.JoinedDs(strip, ds, out int own0);   // 切らずに通す継ぎ目の先まで 1 本の線で（押し出しと同じ）
+                bool pinA = own0 == 0, pinB = own0 + own == ds.Count;       // 範囲の端が、継ぎ目の先へ続かない本当の端か
+                ds = FineRows(ds, Raw, 0.18f + w);                          // 押し出しと同じ行で（輪を切る点が同じになる）
+                ds = JoinRows(ds, Raw);     // 先に突き合わせの始まりと終わり。そのあとで、突き合わせの行どうしの間で相手が跳ぶ所を探す
+                ds = SwitchRows(ds, Raw);
+                int m = ds.Count;
+                D = ds.ToArray(); Yh = new float[m]; Oh = new float[m]; moved = new bool[m];
+                if (m < 3) return;
+                var col = new Vector3[m]; var fix = new Vector3[m]; var fw = new Vector3[m]; var rootP = new Vector3[m];
+                var y = new float[m]; var oy = new float[m]; var pin = new bool[m]; var self = new bool[m]; var free = new bool[m];
+                var rootB = new Vector3[m]; var zero = new bool[m];
+                for (int i = 0; i < m; i++)
+                {
+                    var o = Raw(D[i]);
+                    KaidoMeshBuilder.Interpolate(strip, D[i], out var pos, out fw[i], out var right, out _, lat);
+                    rootP[i] = pos;
+                    y[i] = pos.y + o.dy; oy[i] = y[i] + o.step;
+                    col[i] = pos + right * (sgn * (0.18f + Mathf.Max(0f, o.w))); col[i].y = y[i];
+                    rootB[i] = pos + right * (sgn * 0.18f); zero[i] = o.w <= 1e-4f;
+                    fix[i] = pos + right * (sgn * (0.18f + w));
+                    pin[i] = o.road; self[i] = o.joined && o.self; free[i] = !o.faced;
+                }
+                if (pinA) pin[0] = true;
+                if (pinB) pin[m - 1] = true;
+                // 押し出しと同じ決まりで輪を切った列の上で、外縁に沿った距離を測る（輪の中の行は 1 点 = 距離 0）
+                EndCuts(strip, ds, fw, lat, out var farA, out var farB, out var nearA, out var nearB);
+                if (farA.HasValue || farB.HasValue) RoadEndCuts(fix, fw, ref farA, ref farB, ref nearA, ref nearB);
+                // 幅 0 の行（付け根の列の輪の中）は、付け根の列の輪を切った所に置く（押し出しの UnfoldColumns と同じ）
+                {
+                    var rc = new Vector3[m];
+                    for (int i = 0; i < m; i++) { rc[i] = rootB[i]; }
+                    KaidoMeshBuilder.Unfold(rc, fw, farA, farB);
+                    for (int i = 0; i < m; i++) if (zero[i]) col[i] = new Vector3(rc[i].x, col[i].y, rc[i].z);
+                }
+                KaidoMeshBuilder.Unfold(col, fw, farA, farB, null, null, self);
+                var b = new float[m];   // b[i] = 行 i-1 から行 i までに変わってよい高さ
+                for (int i = 1; i < m; i++)
+                {
+                    float dt = new Vector2(col[i].x - col[i - 1].x, col[i].z - col[i - 1].z).magnitude;
+                    float du = new Vector2(rootP[i].x - rootP[i - 1].x, rootP[i].z - rootP[i - 1].z).magnitude;
+                    float rs = du > 1e-3f ? Mathf.Abs(rootP[i].y - rootP[i - 1].y) / du : 0f;
+                    b[i] = Mathf.Max(OuterSlope, OuterSteep * rs) * dt;
+                }
+                float[] Env(float[] v, bool[] skip = null)   // skip: 自分の値を持たない行（前後の行の値をつなぐだけ。答えは使わない）
+                {
+                    var up = (float[])v.Clone(); var dn = (float[])v.Clone();   // v の下にある一番高いなだらかな線 / 上にある一番低いなだらかな線
+                    if (skip != null) for (int i = 0; i < m; i++) if (skip[i] && !pin[i]) { up[i] = float.PositiveInfinity; dn[i] = float.NegativeInfinity; }
+                    var hi = new float[m]; var lo = new float[m];               // 動かさない行から届く高さの上限 / 下限
+                    for (int i = 0; i < m; i++) { hi[i] = pin[i] ? v[i] : float.PositiveInfinity; lo[i] = pin[i] ? v[i] : float.NegativeInfinity; }
+                    for (int i = 1; i < m; i++)
+                    {
+                        up[i] = Mathf.Min(up[i], up[i - 1] + b[i]); dn[i] = Mathf.Max(dn[i], dn[i - 1] - b[i]);
+                        hi[i] = Mathf.Min(hi[i], hi[i - 1] + b[i]); lo[i] = Mathf.Max(lo[i], lo[i - 1] - b[i]);
+                    }
+                    for (int i = m - 2; i >= 0; i--)
+                    {
+                        up[i] = Mathf.Min(up[i], up[i + 1] + b[i + 1]); dn[i] = Mathf.Max(dn[i], dn[i + 1] - b[i + 1]);
+                        hi[i] = Mathf.Min(hi[i], hi[i + 1] + b[i + 1]); lo[i] = Mathf.Max(lo[i], lo[i + 1] - b[i + 1]);
+                    }
+                    var res = new float[m];
+                    for (int i = 0; i < m; i++) res[i] = pin[i] || (skip != null && skip[i]) ? v[i] : Mathf.Clamp((up[i] + dn[i]) * 0.5f, lo[i], hi[i]);
+                    return res;
+                }
+                // 向かいの歩道面の高さは、相手のいる行だけの値: 相手のいない行は自分の値を持たず（前後の行をつなぐだけ）、段は 0 のまま
+                Yh = Env(y); Oh = Env(oy, free);
+                for (int i = 0; i < m; i++) if (free[i] && !pin[i]) Oh[i] = Yh[i] + (oy[i] - y[i]);
+                // 折り返した自分の列と突き合わせた行（継ぎ目）: 継ぎ目の線は、行きの列と帰りの列が同じ線をなぞっている（枝の分かれ目では 3 本）。
+                // 同じ点を通る列どうしは、付け根の高さの差が Level までなら同じ高さ（行ごとの決まりと同じ: 両方が寄って同じ高さで接する）。
+                // Level を超える相手とは、寄せた残りがそのまま段（高い側が壁を下げる）。枝の分かれ目では、同じ高さで接する 2 組が段のある 1 組とつながるので、
+                // 段は分かれ目で 0 になって、そこから立ち上がる（行ごとに決めた段をそのまま使うと、分かれ目で壁の端が宙に切れる）。
+                // 行ごとに決めた高さは、相手の選び方が行によって違って合わないので、同じ高さの相手と寄せ合い、外縁の線に沿ってなだらかにし直すのを繰り返す。
+                // 向かいの面の高さは、その点を通る相手の列の高さそのもの（面が必ず閉じる）
+                bool anySelf = false; for (int i = 0; i < m && !anySelf; i++) anySelf = self[i];
+                if (anySelf)
+                {
+                    var tc = new float[m];
+                    for (int i = 1; i < m; i++) tc[i] = tc[i - 1] + new Vector2(col[i].x - col[i - 1].x, col[i].z - col[i - 1].z).magnitude;
+                    var pj = new List<(int j, float f, bool flat)>[m];   // 相手の列の位置（線分 j..j+1 の上の f）と、同じ高さで接する相手か
+                    var found = new List<(int j, float f, float dist, float at)>();
+                    for (int i = 0; i < m; i++)
+                    {
+                        if (!self[i]) continue;
+                        Vector2 q = new Vector2(col[i].x, col[i].z);
+                        found.Clear();
+                        for (int j = 0; j + 1 < m; j++)
+                        {
+                            if (!self[j] && !self[j + 1]) continue;
+                            Vector2 a = new Vector2(col[j].x, col[j].z), e = new Vector2(col[j + 1].x, col[j + 1].z) - a;
+                            float f = e.sqrMagnitude > 1e-10f ? Mathf.Clamp01(Vector2.Dot(q - a, e) / e.sqrMagnitude) : 0f;
+                            float dist = (q - (a + e * f)).magnitude;
+                            if (dist >= SeamNear) continue;
+                            float at = Mathf.Lerp(tc[j], tc[j + 1], f);
+                            if (Mathf.Abs(at - tc[i]) < 4f * dist + 0.02f) continue;   // 同じ向きの列の続き（となりの行）
+                            found.Add((j, f, dist, at));
+                        }
+                        found.Sort((u, v) => u.dist.CompareTo(v.dist));
+                        foreach (var c in found)
+                        {
+                            bool dup = false;   // 同じ列の、となりの線分
+                            if (pj[i] != null) foreach (var u in pj[i]) if (Mathf.Abs(Mathf.Lerp(tc[u.j], tc[u.j + 1], u.f) - c.at) < SeamPass) { dup = true; break; }
+                            if (dup) continue;
+                            float ro = Mathf.Lerp(rootP[c.j].y, rootP[c.j + 1].y, c.f);
+                            (pj[i] ??= new List<(int j, float f, bool flat)>()).Add((c.j, c.f, Mathf.Abs(ro - rootP[i].y) <= Level + 1e-3f));
+                        }
+                    }
+                    float Opp(float[] src, (int j, float f, bool flat) u) => Mathf.Lerp(src[u.j], src[u.j + 1], u.f);
+                    for (int it = 0; it < SeamIters; it++)
+                    {
+                        var Y2 = (float[])Yh.Clone();
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (pj[i] == null || pin[i]) continue;
+                            float sum = Yh[i]; int cnt = 1;
+                            foreach (var u in pj[i]) if (u.flat) { sum += Opp(Yh, u); cnt++; }
+                            Y2[i] = sum / cnt;
+                        }
+                        Yh = it + 1 < SeamIters ? Env(Y2) : Y2;
+                    }
+                    for (int i = 0; i < m; i++)
+                    {
+                        if (!self[i]) continue;
+                        if (pj[i] != null)
+                        {
+                            float o2 = Yh[i], gap = -1f;   // 段のある相手がいればその面の高さ（差の大きい方）。同じ高さの相手だけなら段は無い
+                            foreach (var u in pj[i]) { float yo = Opp(Yh, u); if (!u.flat && Mathf.Abs(yo - Yh[i]) > gap) { o2 = yo; gap = Mathf.Abs(yo - Yh[i]); } }
+                            Oh[i] = gap < SeamSnap ? Yh[i] : o2;
+                        }
+                        else if ((i > 0 && tc[i] - tc[i - 1] < 1e-3f) || (i < m - 1 && tc[i + 1] - tc[i] < 1e-3f)) Oh[i] = Yh[i];   // 行が 1 点に集まった所: 相手はその点そのもの
+                    }
+                }
+                for (int i = 0; i < m; i++) moved[i] = Mathf.Abs(Yh[i] - y[i]) > 1e-4f || Mathf.Abs(Oh[i] - oy[i]) > 1e-4f;
+            }
+            return d =>
+            {
+                var o = Raw(d);
+                if (D == null) Table();
+                int m = D.Length;
+                if (m < 3 || d < D[0] - 1e-4f || d > D[m - 1] + 1e-4f) return o;
+                int lo = 0, hi = m - 1;
+                while (hi - lo > 1) { int mid = (lo + hi) / 2; if (D[mid] <= d) lo = mid; else hi = mid; }
+                if (!moved[lo] && !moved[hi]) return o;   // もとから収まっている所はそのまま
+                float t = Mathf.InverseLerp(D[lo], D[hi], d);
+                KaidoMeshBuilder.Interpolate(strip, d, out var pos, out _, out _, out _, lat);
+                float Y = Mathf.Lerp(Yh[lo], Yh[hi], t), O = Mathf.Lerp(Oh[lo], Oh[hi], t);
+                o.dy = Y - pos.y; o.step = O - Y;
+                return o;
             };
         }
 
@@ -1469,6 +2229,8 @@ namespace KaidoTool.Editor
             // 外縁が歩道の無い車道に届く所は、歩道面をその縁石の分だけ手前で止め、外縁に縁石を付ける（どの区間の車道でも、縁石付きの歩道なら縁石で接する）
             var full = walkOuter;
             if (full != null && !noCurb) walkOuter = d => { var o = full(d); if (o.road) o.w = Mathf.Max(0f, o.w - 0.18f); return o; };
+            var seenWas = endCutSeen; float reachWas = endCutReach;
+            endCutSeen = noCurb ? null : new EndCut[2]; endCutReach = 0.18f + w;
             try
             {
                 for (int k = 1; k < keys.Count; k++)
@@ -1477,8 +2239,9 @@ namespace KaidoTool.Editor
                     if (c.d - a.d < 0.01f) continue;
                     SidewalkMorph(b, strip, a.d, c.d, lat, sgn, w, a.top, c.top, sub, walkSub);
                 }
+                if (endCutSeen != null) EndCurbs(b, sub);
             }
-            finally { walkOuter = full; }
+            finally { walkOuter = full; endCutSeen = seenWas; endCutReach = reachWas; }
             if (full != null && !noCurb) OuterCurbs(b, strip, from, to, lat, sgn, w, sub, full);
         }
 
@@ -1589,8 +2352,15 @@ namespace KaidoTool.Editor
             float uv = walkSub != sub ? 1f : 4f;   // マテリアルの歩道面は UV をメートル単位に（タイルの大きさはマテリアルの Tiling）
             bool morph = Mathf.Abs(topFrom - topTo) > 1e-4f;
             if (!noCurb) Slab(b, strip, from, to, lat, sgn, CurbPolyAt(topFrom), sub, true, true, 4f, CurbSmooth, morph ? CurbPolyAt(topTo) : null);
-            if (!morph && pits != null && pits.Count > 0) { WalkWithPits(b, strip, from, to, lat, sgn, w, topFrom, walkSub, uv, sub); return; }
-            Slab(b, strip, from, to, lat, sgn, WalkPolyAt(w, topFrom), walkSub, true, true, uv, 0f, morph ? WalkPolyAt(w, topTo) : null, walkOuter, walkOuterXZ);
+            // 歩道面: 端の切り口のうち相手の足の車道に面した所は、縁石の分だけ手前で止める（そこに切り口に沿う縁石を置く。SidewalkRanges の EndCurbs）
+            float insetWas = endCutInset;
+            endCutInset = !noCurb && endCutSeen != null ? 0.18f : 0f;
+            try
+            {
+                if (!morph && pits != null && pits.Count > 0) { WalkWithPits(b, strip, from, to, lat, sgn, w, topFrom, walkSub, uv, sub); return; }
+                Slab(b, strip, from, to, lat, sgn, WalkPolyAt(w, topFrom), walkSub, true, true, uv, 0f, morph ? WalkPolyAt(w, topTo) : null, walkOuter, walkOuterXZ);
+            }
+            finally { endCutInset = insetWas; }
         }
 
         /// <summary>いま作っている歩道の植えます（ストリップ距離の中心、歩道の断面の横位置 x0..x1）。null なら無し。</summary>
@@ -1718,6 +2488,7 @@ namespace KaidoTool.Editor
             if (n < 2) return Pair.None;
             if (n == 2 && g.throughMode && !g.cut) return Pair.None;   // 継ぎ目（切らずに通す方式）: 歩道の線はそのまま交差点まで続いている
             if (A.partner == B) return Pair.None;                       // 上下線の対の間（分離帯の切れ目）は角の歩道も通しも作らない
+            if (A.lapNext) return Pair.None;                            // 重なったまま切り口まで来る 2 本の間に島は無い
             SA = FindSidewalk(net, A, true);    // A の左縁
             SB = FindSidewalk(net, B, false);   // B の右縁
             // 近すぎる道と帯が重なる端の側の歩道は無いものとする（区間の沿道と同じく作らない。KaidoClearance.Open）
@@ -1745,13 +2516,13 @@ namespace KaidoTool.Editor
         /// 帯どうしの重なりのいちばん遠い点は 2 本の歩道の外縁が交わる街区の角 Q なので、Q が切り口より先にある枝はそこまで切る。
         /// 90° や鈍角では Q は切り口より手前にあり、何も変わらない。片方に歩道が無ければ相手の幅で仮の外縁を置く。
         /// </summary>
-        struct Frame { public Vector3 PA, dA, PB, dB; public float wA, wB, cutA, cutB, sA, sB; public bool joined, qA, qB; public float qcutA, qcutB; }   // sA / sB: 角の曲線が縁を離れる距離（PA / PB の位置）。joined: 端の外縁を相手と突き合わせて詰めた（外縁の線が無い）。qA / qB: その端を街区の角 Q まで切り詰めた（端の外縁が Q）
+        struct Frame { public Vector3 PA, dA, PB, dB; public float wA, wB, cutA, cutB, sA, sB; public bool joined, qA, qB, shortEnd; public float qcutA, qcutB, dyA, dyB; }   // sA / sB: 角の曲線が縁を離れる距離（PA / PB の位置）。joined: 端の外縁を相手と突き合わせて詰めた（外縁の線が無い）。qA / qB: その端を街区の角 Q まで切り詰めた（端の外縁が Q）
 
         /// <summary>
         /// 枝 2 本の道なりの継ぎ目（切り離し方式）か。KaidoNodes はこの角の車道の縁を隅切り無しの滑らかな曲線にするので、
         /// 歩道の外縁もその曲線を外へずらした曲線にする（街区の角 Q は作らない。Q で切り詰めもしない）。
         /// </summary>
-        static bool Seam(KaidoNodes.Geometry g, KaidoNodes.Approach A, KaidoNodes.Approach B) => g.cut && g.approaches.Count == 2 && A.through && B.through;
+        static bool Seam(KaidoNodes.Geometry g, KaidoNodes.Approach A, KaidoNodes.Approach B) => g.cut && A.through && B.through;
 
         static Frame CornerFrame(KaidoNetwork net, KaidoNodes.Approach A, KaidoNodes.Approach B, KaidoNetwork.SideLine SA, KaidoNetwork.SideLine SB, bool seam)
         {
@@ -1777,7 +2548,8 @@ namespace KaidoTool.Editor
                 if (tA < 0f) { f.cutA = Mathf.Max(f.sA, Mathf.Min(f.sA - tA, CutCap(net, A))); shortA = f.cutA < f.sA - tA - 0.01f; f.qA = !shortA; }
                 if (tB > 0f) { f.cutB = Mathf.Max(f.sB, Mathf.Min(f.sB + tB, CutCap(net, B))); shortB = f.cutB < f.sB + tB - 0.01f; f.qB = !shortB; }
                 // Q は切れ目の位置の向きで延ばした線の交点なので、切り詰めた先の実際の縁（分割点の向きの差・曲がり）では数 cm ずれる。
-                // 切り詰めた先の縁の点と向きで交点を求め直す（ずれたままだと、直線の歩道の端の外縁の点が両側で別の点になり、角の外縁に細いとがりが出る）
+                // 切り詰めた先の縁の点と向きで交点を求め直す（ずれたままだと、直線の歩道の端の外縁の点が両側で別の点になり、角の外縁に細いとがりが出る）。
+                // 求め直した Q が区間の半分より先なら、その端は Q まで届いていない（届いた扱いのままだと、その先で重なる分を誰も受け持たない）
                 for (int it = 0; it < 6 && (f.qA || f.qB); it++)
                 {
                     EdgePoint(net, A, true, f.cutA, out Vector3 qa, out Vector3 oa);
@@ -1789,20 +2561,26 @@ namespace KaidoTool.Editor
                     Vector2 w2 = b2 - a2;
                     float ta = (w2.x * v2.y - w2.y * v2.x) / c2, tb = (w2.x * u2.y - w2.y * u2.x) / c2;
                     bool moved = false;
-                    if (f.qA && Mathf.Abs(ta) > 1e-4f) { float c = Mathf.Clamp(f.cutA - ta, f.sA, CutCap(net, A)); moved |= Mathf.Abs(c - f.cutA) > 1e-4f; f.cutA = c; }
-                    if (f.qB && Mathf.Abs(tb) > 1e-4f) { float c = Mathf.Clamp(f.cutB + tb, f.sB, CutCap(net, B)); moved |= Mathf.Abs(c - f.cutB) > 1e-4f; f.cutB = c; }
+                    if (f.qA && Mathf.Abs(ta) > 1e-4f) { float want = f.cutA - ta, c = Mathf.Clamp(want, f.sA, CutCap(net, A)); moved |= Mathf.Abs(c - f.cutA) > 1e-4f; f.cutA = c; if (want > c + 0.01f) { shortA = true; f.qA = false; } }
+                    if (f.qB && Mathf.Abs(tb) > 1e-4f) { float want = f.cutB + tb, c = Mathf.Clamp(want, f.sB, CutCap(net, B)); moved |= Mathf.Abs(c - f.cutB) > 1e-4f; f.cutB = c; if (want > c + 0.01f) { shortB = true; f.qB = false; } }
                     if (!moved) break;
                 }
             }
+            // 街区の角 Q まで届かない（区間が短い）角は、どちらの帯も切り詰めない。島は直線の歩道どうしの突き合わせ（中間線・平均の高さ）が作り、
+            // 角の歩道は鼻先の曲線だけを受け持つ。区間の半分まで切り詰めて角の歩道が島を作ると、切り詰めの長さが 2 本で違うので、
+            // 片方は角の歩道・向かいは直線の歩道という所ができ、形も高さも合わない
+            if (shortA || shortB) { shortA = shortB = true; f.qA = f.qB = false; f.cutA = f.sA; f.cutB = f.sB; }
+            f.shortEnd = shortA || shortB;
             // Q まで切り詰められなかった端の外縁は、そこでつながる直線の歩道の端の外縁にそろえる（その先の直線の歩道は相手と突き合わせて細い。
             // 決まった幅のままだと外縁が相手の車道の上に出る。幅が自動の歩道は OuterWidth が既に直線の歩道と同じ相手で詰めている）
-            if (shortA && SA != null && SB != null && !AutoWidth(SA)) { float w = EndOuter(net, SA, A, f.cutA); if (w < f.wA - 0.01f) { f.wA = w; f.joined = true; } }
-            if (shortB && SA != null && SB != null && !AutoWidth(SB)) { float w = EndOuter(net, SB, B, f.cutB); if (w < f.wB - 0.01f) { f.wB = w; f.joined = true; } }
+            // 狭い側だけでなく、すき間を埋めて決まった幅より広げた側も同じ（片方だけ決まった幅のままだと、角の歩道の端と直線の歩道の端で外縁の位置も高さも違い、島がちぎれる）
+            if (shortA && SA != null && SB != null && !AutoWidth(SA)) { float w = EndOuter(net, SA, A, f.cutA, out float dy, out bool jo); if (jo || Mathf.Abs(w - f.wA) > 0.01f) { f.wA = w; f.dyA = dy; f.joined = true; } }
+            if (shortB && SA != null && SB != null && !AutoWidth(SB)) { float w = EndOuter(net, SB, B, f.cutB, out float dy, out bool jo); if (jo || Mathf.Abs(w - f.wB) > 0.01f) { f.wB = w; f.dyB = dy; f.joined = true; } }
             // 坂の角: 両端（直線の歩道の端）の路面の縁の高さの差を、角の歩道の外縁（端 → 街区の角 Q → 端）に沿って WalkCornerGrade 以下で配れる長さになるまで、
             // 両方の帯を同じだけ切り詰めて角の歩道に回す（角の歩道の外縁の高さは両端の高さを外縁に沿った長さで補間する。外縁が街区の角の 0.5m しか無いと急な面になる）。
             // 高さの差の無い角は何も変わらない。外縁の長さは決まった幅で測る（ComputeWalkCuts と Corner で同じ切り詰めになるように）
             f.qcutA = f.cutA; f.qcutB = f.cutB;   // 坂で延ばす前（点で立つ物はここまでで切る）
-            if (!seam && Cover != null && SA != null && SB != null && !f.joined)
+            if (!seam && Cover != null && SA != null && SB != null && !f.joined && !f.shortEnd)
                 for (int it = 0; it < 4; it++)
                 {
                     EdgePoint(net, A, true, f.cutA, out Vector3 qa, out Vector3 oa);
@@ -1837,6 +2615,33 @@ namespace KaidoTool.Editor
         /// <summary>角の歩道が直線の歩道から受け持つ分（切り詰めた分）の、車道の縁に沿った点の間隔 (m)。</summary>
         const float EdgeStep = 1f;
 
+        /// <summary>
+        /// 枝 A の車道の縁に沿って a から b まで（交差点からの距離。両端は含まない、a → b の順）の、線を折る所。車道の帯の分割点は必ず入れる
+        /// （車道の縁はそこで折れる。飛ばすと線が折れ目を弦で渡り、カーブの内側で車道の縁との間に細い隙間ができる）。間が EdgeStep より長ければ等分する。
+        /// </summary>
+        static List<float> EdgeStations(KaidoNetwork net, KaidoNodes.Approach A, float a, float b)
+        {
+            var knots = new List<float> { a };
+            var cs = CenterStrips != null && A.arm.spline < CenterStrips.Length ? CenterStrips[A.arm.spline] : null;
+            if (cs != null)
+            {
+                float len = net.splineContainer.Splines[A.arm.spline].GetLength(), lo = Mathf.Min(a, b), hi = Mathf.Max(a, b);
+                var rows = new List<float>();
+                foreach (var s in cs) { float d = A.arm.end ? len - s.distance : s.distance; if (d > lo + 0.02f && d < hi - 0.02f) rows.Add(d); }
+                rows.Sort(); if (a > b) rows.Reverse();
+                knots.AddRange(rows);
+            }
+            knots.Add(b);
+            var res = new List<float>();
+            for (int i = 0; i + 1 < knots.Count; i++)
+            {
+                if (i > 0) res.Add(knots[i]);
+                int n = Mathf.CeilToInt(Mathf.Abs(knots[i + 1] - knots[i]) / EdgeStep);
+                for (int k = 1; k < n; k++) res.Add(Mathf.Lerp(knots[i], knots[i + 1], (float)k / n));
+            }
+            return res;
+        }
+
         /// <summary>歩道の帯を切り詰められる上限（区間の半分。両端の交差点で取り合わない）。</summary>
         static float CutCap(KaidoNetwork net, KaidoNodes.Approach A) => net.splineContainer.Splines[A.arm.spline].GetLength() * 0.5f;
 
@@ -1853,10 +2658,14 @@ namespace KaidoTool.Editor
 
         /// <summary>
         /// 枝 A の端から dist の所での、直線の歩道 r の外縁の距離。直線の歩道と同じ相手（ほかの路面の縁）で詰めた幅
-        /// （幅が自動なら向かいの歩道との中間線まで、決まった幅ならその幅まで）。縁の情報が無いとき（ComputeWalkCuts）は決まった幅
+        /// （向かいの歩道との中間線まで。直線の歩道の押し出しが使う外縁と同じ値）。縁の情報が無いとき（ComputeWalkCuts）は決まった幅
         /// </summary>
-        static float EndOuter(KaidoNetwork net, KaidoNetwork.SideLine r, KaidoNodes.Approach A, float dist)
+        static float EndOuter(KaidoNetwork net, KaidoNetwork.SideLine r, KaidoNodes.Approach A, float dist) => EndOuter(net, r, A, dist, out _, out _);
+
+        /// <summary>dy: その所の外縁の高さの補正（直線の歩道の端と同じ。外縁を詰めていなければ 0）。joined: 向かいの歩道と突き合わせている。</summary>
+        static float EndOuter(KaidoNetwork net, KaidoNetwork.SideLine r, KaidoNodes.Approach A, float dist, out float dy, out bool joined)
         {
+            dy = 0f; joined = false;
             if (lastEdges != null && nodeStrips != null && r.spline >= 0 && r.spline < nodeStrips.Length)
             {
                 var strip = nodeStrips[r.spline];
@@ -1866,7 +2675,9 @@ namespace KaidoTool.Editor
                     float d = A.arm.end ? len - dist : dist;
                     bool auto = AutoWidth(r);
                     var o = OuterLimit(net, lastEdges, strip, r.spline, r.left ? -1 : 1, net.SegmentWidth(r.spline) * 0.5f + Mathf.Max(0f, r.offset), auto ? AutoMaxWidth : SidewalkWidth(r), auto)(d);
-                    return r.offset + 0.18f + (auto ? (o.joined ? Mathf.Max(0f, o.w) : Mathf.Min(o.w, 2.5f)) : Mathf.Clamp(o.w, 0f, SidewalkWidth(r)));
+                    joined = o.joined;
+                    if (!auto && (o.joined || Mathf.Abs(o.w - SidewalkWidth(r)) > 0.01f)) dy = o.dy;   // Extrude と同じ: 突き合わせた所・外縁を詰めた所だけ
+                    return r.offset + 0.18f + (auto ? (o.joined ? Mathf.Max(0f, o.w) : Mathf.Min(o.w, 2.5f)) : Mathf.Max(0f, o.w));   // 決まった幅でも、近い向かいの歩道とは中間線まで広げて突き合わせる（押し出しと同じ）
                 }
             }
             return NominalOuter(r);
@@ -1880,6 +2691,7 @@ namespace KaidoTool.Editor
         {
             var res = new Dictionary<(int, bool, bool), float>();
             StandCuts = new Dictionary<(int, bool, bool), float>();
+            ShortPairs = new HashSet<(int, int)>();
             void Put(Dictionary<(int, bool, bool), float> dst, KaidoNodes.Approach A, bool leftOfArm, float cut)
             {
                 if (cut <= A.markTrim + 0.02f) return;
@@ -1894,8 +2706,18 @@ namespace KaidoTool.Editor
                 {
                     var A = g.approaches[i];
                     var B = g.approaches[(i + 1) % n];
-                    if (PairMode(net, g, A, B, out var SA, out var SB) != Pair.Corner) continue;
+                    var mode = PairMode(net, g, A, B, out var SA, out var SB);
+                    if (mode == Pair.Half && HalfBand(net, g, SA != null ? B : A) > 0f)
+                    {
+                        // 片方だけの歩道が相手の縁に沿う帯へ回る角: 街区の角 Q は 2 本の帯の外縁の角。Q が切り口より先なら、歩道のある枝をそこまで切る（HalfCorner が受け持つ）
+                        var hf = CornerFrame(net, A, B, SA, SB, false);
+                        if (SA != null) { Put(res, A, true, hf.cutA); Put(StandCuts, A, true, hf.qcutA); }
+                        else { Put(res, B, false, hf.cutB); Put(StandCuts, B, false, hf.qcutB); }
+                        continue;
+                    }
+                    if (mode != Pair.Corner) continue;
                     var f = CornerFrame(net, A, B, SA, SB, Seam(g, A, B));
+                    if (f.shortEnd) { ShortPairs.Add((A.arm.spline, B.arm.spline)); ShortPairs.Add((B.arm.spline, A.arm.spline)); }
                     Put(res, A, true, f.cutA);
                     Put(res, B, false, f.cutB);
                     Put(StandCuts, A, true, f.qcutA);
@@ -1904,6 +2726,13 @@ namespace KaidoTool.Editor
             }
             return res;
         }
+
+        /// <summary>
+        /// 片方の枝だけに歩道がある角で、歩道の無い相手の枝 other の縁に沿って続ける帯の長さ（相手の切り口から）。
+        /// 相手の枝に横断歩道があれば、その奥の端 +0.5m（歩く人の着く所まで歩道）。無ければ 0（相手の縁の線で止める）。
+        /// </summary>
+        static float HalfBand(KaidoNetwork net, KaidoNodes.Geometry g, KaidoNodes.Approach other)
+            => other.arm.crosswalk && g.approaches.Count >= 3 ? net.intersection.crosswalkInset + net.intersection.crosswalkLength + 0.5f : 0f;
 
         /// <summary>脇道の口の歩道の扱い。自動は巻き込む（続けるのは手で選んだときだけ）。</summary>
         public static KaidoNetwork.SidewalkMode Mode(KaidoNetwork net, KaidoNodes.Approach S)
@@ -1974,6 +2803,9 @@ namespace KaidoTool.Editor
             noCurb = false;
         }
 
+        /// <summary>角の曲線の点のうち、両端（PA / PB）からこの距離 (m) 以内の点は両端と同じ点とみなす。</summary>
+        const float EndNear = 0.05f;
+
         /// <summary>角の縁石の線: A の縁の点 PA から、隅切りの曲線（切り離し方式なら交差点の面の角の曲線）を通って B の縁の点 PB まで。ua: A の交差点へ向かう向き、ub: B の外へ向かう向き。</summary>
         static void CurvePoints(KaidoNodes.Geometry g, KaidoNodes.Approach A, Vector3 PA, Vector3 PB, Vector2 ua, Vector2 ub, float radius, List<Vector3> pts)
         {
@@ -1983,7 +2815,14 @@ namespace KaidoTool.Editor
             if (g.cut && A.cornerToNext.Count > 0)
             {
                 // 切り離し方式: 交差点の面の角の曲線そのものに沿う（縁石が路面の縁と一致する）
-                foreach (var p in A.cornerToNext) pts.Add(new Vector3(p.x, 0f, p.z));
+                // 両端（PA / PB）とほぼ同じ点は入れない: 鼻先の弧（KaidoNodes.NoseBeyondCut）は両端の接点を含む。PA / PB は帯の分割点の間の補間、弧の端は
+                // スプラインそのものなので、曲がった枝では 1〜2cm ずれて重ならず、端に向きの違う短い辺ができて、そこから外縁へ引く線が暴れる
+                foreach (var p in A.cornerToNext)
+                {
+                    Vector2 q = XZ(p);
+                    if ((q - pa).sqrMagnitude < EndNear * EndNear || (q - pb).sqrMagnitude < EndNear * EndNear) continue;
+                    pts.Add(new Vector3(p.x, 0f, p.z));
+                }
             }
             else if (Mathf.Abs(cross) > 1e-3f)
             {
@@ -2115,8 +2954,8 @@ namespace KaidoTool.Editor
             var other = onA ? B : A;
             Vector2 vOut = onA ? ub : -ua;                                        // 相手の縁の線の、交差点から外への向き
             Vector2 nB = new Vector2(-vOut.y, vOut.x); if (Side(po + nB) * Mathf.Sign(s0) < 0f) nB = -nB;   // 相手の縁の線から歩道の側
-            bool cw = other.arm.crosswalk && g.approaches.Count >= 3;
-            float lb = cw ? net.intersection.crosswalkInset + net.intersection.crosswalkLength + 0.5f : 0f;
+            float lb = HalfBand(net, g, other);
+            bool cw = lb > 0f;
             float reach = w - r.offset;   // 内縁が自分の外縁に着く、縁からの距離
             float dv = Vector2.Dot(vOut, nOut);
             // 相手の縁（切り口から外へ t）: 切り口より先は相手の道の実際の縁（曲がる道なら曲がる。直線で延ばすと相手の車道に乗る）、手前は切り口での向きの直線。
@@ -2171,6 +3010,23 @@ namespace KaidoTool.Editor
                 break;
             }
             if (inner.Count < 2) return;
+            // 相手の縁に沿う帯へ回る角で、直線の歩道を街区の角 Q まで切ってある（ComputeWalkCuts。鋭角）: 切った分は車道の縁の折れ線に沿って受け持つ（Corner と同じ）。
+            // 始まりの断面・自分の外縁の線は、切った所の縁の点と向き
+            {
+                float sOwn = onA ? fr.sA : fr.sB, cutOwn = onA ? fr.cutA : fr.cutB;
+                if (cw && cutOwn > sOwn + 0.02f)
+                {
+                    var own = onA ? A : B;
+                    var pre = new List<Vector3>();
+                    EdgePoint(net, own, onA, cutOwn, out Vector3 pc, out Vector3 dc);
+                    pre.Add(pc);
+                    foreach (float st in EdgeStations(net, own, cutOwn, sOwn)) { EdgePoint(net, own, onA, st, out Vector3 q, out _); pre.Add(q); }
+                    inner.InsertRange(0, pre);
+                    d3 = -dc; d3.y = 0f; d3.Normalize();
+                    nOut3 = onA ? Vector3.Cross(Vector3.up, d3) : Vector3.Cross(Vector3.up, -d3); nOut3.y = 0f; nOut3.Normalize();
+                    P0 = pc; u = XZ(d3); nOut = XZ(nOut3); p0 = XZ(P0); o0 = p0 + nOut * w;
+                }
+            }
             var strip = new List<Sample>();
             float acc2 = 0f;
             for (int k = 0; k < inner.Count; k++)
@@ -2192,6 +3048,7 @@ namespace KaidoTool.Editor
             }
             bool curb = CurbNear(net, onA ? A : B, r);
             var ds = new List<float>(); var xs = new List<Vector2>();
+            List<float> halfS = null; float halfTotal = 0f;   // 相手の縁に沿う帯へ回る角: 内縁の各点が当たる外縁の位置（外縁の折れ線に沿った長さ）と、外縁の全長
             var low = new List<(float a, float b, float top)>();
             int last = strip.Count - 1;
             // 始まりの断面は直線の歩道の端と同じ向き
@@ -2207,6 +3064,19 @@ namespace KaidoTool.Editor
                     Vector2 e = oo[k + 1] - oo[k]; float f = Vector2.Dot(hx - oo[k], e) / Mathf.Max(1e-8f, e.sqrMagnitude);
                     if (f >= -1e-3f && f <= 1f + 1e-3f && Vector2.Dot(hx - o0, u) >= -0.01f) { qc = hx; qi = k; }
                 }
+            if (along && qi < 0)
+            {
+                // 直線の歩道を街区の角 Q まで切った角: 始まりの外縁の点がもう Q の上（自分の外縁の線は長さ 0。前で当たる所は無い）
+                float bd = 0.3f * 0.3f; int bk = -1;
+                for (int k = 0; k + 1 < oo.Count; k++)
+                {
+                    Vector2 e = oo[k + 1] - oo[k];
+                    float f = e.sqrMagnitude > 1e-8f ? Mathf.Clamp01(Vector2.Dot(o0 - oo[k], e) / e.sqrMagnitude) : 0f;
+                    Vector2 h = oo[k] + e * f; float dd = (h - o0).sqrMagnitude;
+                    if (dd < bd) { bd = dd; bk = k; }
+                }
+                if (bk >= 0) { qc = o0; qi = bk; }   // 角は始まりの外縁の点そのもの（別の点にすると、間に細い三角形ができる）
+            }
             if (along && qi >= 0)
             {
                 // 相手の縁に沿う帯の終わり: 断面は相手の縁に直角（直線の歩道の端と同じ）。外縁は 自分の外縁 → 2 本の外縁の角 → 相手の帯の外縁。
@@ -2214,19 +3084,21 @@ namespace KaidoTool.Editor
                 var poly = new List<Vector2> { o0, qc };
                 for (int k = qi + 1; k < oo.Count; k++) poly.Add(oo[k]);
                 Vector2 fo = oo[oo.Count - 1];
+                if ((qc - o0).sqrMagnitude < 0.3f * 0.3f) { qc = o0; poly[1] = o0; }   // 角が始まりの外縁の点のすぐそば（直線の歩道を Q まで切った）: 同じ点（別の点にすると、間に細い三角形ができる）
                 InsertFacing(strip, qc);
+                halfS = new List<float>(); halfTotal = PolyParam(fo, poly);
                 last = strip.Count - 1;
                 { Vector2 nE = OEdge(tEnd).n; Vector3 nb3 = new Vector3(nE.x, 0f, nE.y); var s = strip[last]; s.right = nb3 * sgn; s.forward = Vector3.Cross(s.right, Vector3.up).normalized; strip[last] = s; }
                 float lastP = 0f;
                 for (int k = 0; k < strip.Count; k++)
                 {
                     Vector2 p = XZ(strip[k].pos), dir = (XZ(strip[k].right) * sgn).normalized;
-                    Vector2 hit = k == 0 ? o0 : k == last ? fo : RayHit(p, dir, poly) ?? PolyPoint(PolyParam(p + dir * w, poly), poly);
+                    Vector2 hit = k == 0 ? o0 : k == last ? fo : RayHit(p, dir, poly, w * XZ(strip[k].right).magnitude + RayPast) ?? PolyPoint(PolyParam(p + dir * w, poly), poly);
                     hit = SnapVertex(hit, poly);
                     float s = PolyParam(hit, poly);
                     if (k > 0 && s < lastP) { s = lastP; hit = PolyPoint(s, poly); }
                     lastP = s;
-                    ds.Add(strip[k].distance); xs.Add(hit);
+                    ds.Add(strip[k].distance); xs.Add(hit); halfS.Add(k == last ? halfTotal : s);
                 }
                 // 横断歩道の所は縁石を下げる（直線の歩道の横断歩道の接続部と同じ）。相手の縁の線の上の距離 t → ストリップの距離 L - (tEnd - t)
                 float L = strip[last].distance, ci = net.intersection.crosswalkInset;
@@ -2273,8 +3145,60 @@ namespace KaidoTool.Editor
             };
             int csub = SubOf(mats, MaterialOf(r));
             noCurb = !curb;
+            walkOuterDY = halfS != null ? OuterDY(strip, halfS, halfTotal, false, 0f, 0f) : null;   // 外縁の高さは外縁に沿った長さの関数（街区の角に集まる行は同じ高さ。Corner と同じ）
             try { SidewalkRanges(b, strip, 0f, strip[strip.Count - 1].distance, sgn * r.offset, sgn, SidewalkWidth(r), csub, WalkSub(mats, r, csub), low); }
-            finally { noCurb = false; walkOuterXZ = null; }
+            finally { noCurb = false; walkOuterXZ = null; walkOuterDY = null; }
+        }
+
+        /// <summary>
+        /// 角の歩道の外縁の高さの補正（ストリップの距離 → 内縁の高さに足す量）。strip: 内縁（縁石の線）、outerS: 内縁の各点が当たる外縁の位置（外縁の折れ線に沿った長さ）、
+        /// outerTotal: 外縁の全長。joined: 両端の外縁を相手と突き合わせてある（dyA / dyB = 両端の外縁の高さの補正）。Corner と HalfCorner で同じ決まり。
+        /// </summary>
+        static System.Func<float, float> OuterDY(List<Sample> strip, List<float> outerS, float outerTotal, bool joined, float dyA, float dyB)
+        {
+            System.Func<float, float> outerDY = null;
+            if (outerS != null && (outerTotal > 1e-3f || joined) && outerS.Count == strip.Count)
+            {
+                int n = strip.Count;
+                float y0 = strip[0].pos.y, y1 = strip[n - 1].pos.y;
+                var h = new float[n];
+                if (joined)
+                {
+                    // 両端はつながる直線の歩道の端と同じ高さ（両側の車道の縁の平均）。間は外縁に沿って（外縁が 1 点なら内縁に沿って）すりつける
+                    float ya = y0 + dyA, yb = y1 + dyB, L = strip[n - 1].distance;
+                    for (int k = 0; k < n; k++) h[k] = Mathf.Lerp(ya, yb, outerTotal > 1e-3f ? outerS[k] / outerTotal : L > 1e-4f ? strip[k].distance / L : 0f);
+                }
+                else if (Mathf.Abs(y1 - y0) < WalkOuterGrade * outerTotal)
+                {
+                    for (int k = 0; k < n;)
+                    {
+                        int j = k; float sum = 0f;
+                        while (j < n && outerS[j] - outerS[k] < 1e-4f) sum += strip[j++].pos.y;
+                        for (int q = k; q < j; q++) h[q] = sum / (j - k);
+                        k = j;
+                    }
+                    // 両端は直線の歩道の端と同じ高さ。端と同じ外縁の点に集まる行（端を街区の角 Q まで切り詰めた扇）も同じ高さにする
+                    // （平均のままだと Q に高さの違う点が重なり、外縁に段・とがりが出る）
+                    for (int k = 0; k < n && outerS[k] - outerS[0] < 1e-4f; k++) h[k] = y0;
+                    for (int k = n - 1; k >= 0 && outerS[n - 1] - outerS[k] < 1e-4f; k--) h[k] = y1;
+                    for (int it = 0; it < 4; it++)
+                    {
+                        for (int k = 1; k < n - 1; k++) { float gl = WalkOuterGrade * (outerS[k] - outerS[k - 1]); h[k] = Mathf.Clamp(h[k], h[k - 1] - gl, h[k - 1] + gl); }
+                        for (int k = n - 2; k > 0; k--) { float gl = WalkOuterGrade * (outerS[k + 1] - outerS[k]); h[k] = Mathf.Clamp(h[k], h[k + 1] - gl, h[k + 1] + gl); }
+                    }
+                }
+                else for (int k = 0; k < n; k++) h[k] = Mathf.Lerp(y0, y1, outerS[k] / outerTotal);
+                var dds = new List<float>(); var dys = new List<float>();
+                for (int k = 0; k < n; k++) { dds.Add(strip[k].distance); dys.Add(h[k] - strip[k].pos.y); }
+                outerDY = d =>
+                {
+                    if (d <= dds[0]) return dys[0];
+                    for (int k = 0; k + 1 < dds.Count; k++)
+                        if (d <= dds[k + 1]) return Mathf.Lerp(dys[k], dys[k + 1], dds[k + 1] - dds[k] > 1e-5f ? (d - dds[k]) / (dds[k + 1] - dds[k]) : 1f);
+                    return dys[dys.Count - 1];
+                };
+            }
+            return outerDY;
         }
 
         /// <summary>
@@ -2294,12 +3218,11 @@ namespace KaidoTool.Editor
             // 両端の断面の向き（dA, dB）はその切り詰めの位置の接線
             float straightA = fr.cutA - fr.sA, straightB = fr.cutB - fr.sB;
             Vector2 ua = XZ(dA).normalized, ub = XZ(dB).normalized;
-            // 切り詰めた分は車道の縁に沿って 1m ごとの点（曲がった道で弦にすると縁石が車道の縁から離れる）
+            // 切り詰めた分は車道の縁の折れ線に沿う: 車道の帯の分割点で折り、間が長ければ 1m ごとの点（EdgeStations）
             if (straightA > 0.02f)
             {
                 EdgePoint(net, A, true, fr.cutA, out Vector3 p, out Vector3 d); pts.Add(p); dA = -d; armOf.Add(fr.cutA);
-                int n = Mathf.CeilToInt(straightA / EdgeStep);
-                for (int k = 1; k < n; k++) { EdgePoint(net, A, true, fr.cutA - straightA * k / n, out Vector3 q, out _); pts.Add(q); armOf.Add(fr.cutA - straightA * k / n); }
+                foreach (float st in EdgeStations(net, A, fr.cutA, fr.sA)) { EdgePoint(net, A, true, st, out Vector3 q, out _); pts.Add(q); armOf.Add(st); }
             }
             int iA = pts.Count;
             CurvePoints(g, A, PA, PB, ua, ub, radius, pts);
@@ -2309,8 +3232,7 @@ namespace KaidoTool.Editor
             if (iB >= 0 && iB < armOf.Count) armOf[iB] = fr.sB;
             if (straightB > 0.02f)
             {
-                int n = Mathf.CeilToInt(straightB / EdgeStep);
-                for (int k = 1; k < n; k++) { EdgePoint(net, B, false, fr.sB + straightB * k / n, out Vector3 q, out _); pts.Add(q); armOf.Add(fr.sB + straightB * k / n); }
+                foreach (float st in EdgeStations(net, B, fr.sB, fr.cutB)) { EdgePoint(net, B, false, st, out Vector3 q, out _); pts.Add(q); armOf.Add(st); }
                 EdgePoint(net, B, false, fr.cutB, out Vector3 p, out Vector3 d); pts.Add(p); dB = d; armOf.Add(fr.cutB);
             }
             // 高さ（SnapToRoad が路面を探す目安）: 切り詰めた分の点は車道の縁の高さのまま、曲線の点は PA から PB へ距離で補間
@@ -2384,7 +3306,10 @@ namespace KaidoTool.Editor
                 Vector2 u = XZ(fa), v = XZ(fb);
                 float cr = u.x * v.y - u.y * v.x;
                 var poly = new List<Vector2> { pao, pbo };
-                if (Mathf.Abs(cr) > 1e-3f)
+                // 両端を相手と突き合わせてある角（fr.joined。鼻先だけの角）: 両端の外縁の点はもう 2 本の縁の中間線の上にあるので、その 2 点を結ぶ短い線が外縁
+                // （鼻先の弧の中心のあたり。街区の角は無い）。外縁の線どうしの交点で場合を分けると、両端の点が近い鼻先では向きが当てにならない
+                if (fr.joined) split = true;
+                else if (Mathf.Abs(cr) > 1e-3f)
                 {
                     Vector2 w = pbo - pao;
                     float tA = (w.x * v.y - w.y * v.x) / cr, tB = (w.x * u.y - w.y * u.x) / cr;
@@ -2417,7 +3342,9 @@ namespace KaidoTool.Editor
                 {
                     Vector2 p = XZ(strip[k].pos), dir = XZ(strip[k].right).normalized;
                     // 法線の先に外縁が無ければ（外縁が Q の 1 点に集まった扇など）、法線の先の点にいちばん近い外縁の点
-                    Vector2 hit = k == 0 ? pao : k == strip.Count - 1 ? pbo : RayHit(p, dir, poly) ?? PolyPoint(PolyParam(p + dir * wOut, poly), poly);
+                    // 法線の先の外縁は、歩道の幅（留め継ぎの点は 1/cos だけ長い）より遠くには無い。それより先で当たるのは、角の先の辺に浅い角度でかすった所
+                    // （外縁の短い辺が法線とほぼ平行な角。そこへ結ぶと細く急な三角ができ、後ろの行も全部その点に引きずられる）なので、当たらなかったのと同じに扱う
+                    Vector2 hit = k == 0 ? pao : k == strip.Count - 1 ? pbo : RayHit(p, dir, poly, wOut * XZ(strip[k].right).magnitude + RayPast) ?? PolyPoint(PolyParam(p + dir * wOut, poly), poly);
                     hit = SnapVertex(hit, poly);
                     float s = PolyParam(hit, poly);
                     if (k > 0 && s < lastS) { s = lastS; hit = PolyPoint(s, poly); }
@@ -2426,8 +3353,9 @@ namespace KaidoTool.Editor
                     if (k > 0 && k < strip.Count - 1 && SegCross(XZ(strip[k - 1].pos), xs[k - 1], p, hit)) { s = lastS; hit = xs[k - 1]; }
                     // 前の点の 2cm 以内なら同じ点に（扇で外縁の点がほぼ集まる所。数 mm だけずれると間の四角が幅数 mm の細い三角形になる。SnapVertex と同じ距離）
                     if (k > 0 && k < strip.Count - 1 && (hit - xs[k - 1]).sqrMagnitude < 0.02f * 0.02f) { s = lastS; hit = xs[k - 1]; }
-                    // 外縁の点はほかの車道に入れない: 内縁（縁石の外 0.2m）から外縁の点へ進んで車道に当たれば、その縁まで（近い交差点の角どうし・
-                    // 強く曲がった短い枝で外縁が島の外へ出る所。車道の上に出た分は KaidoRoadCover が縁から Margin 内側で切るので、縁沿いにかけらが残る）。
+                    // 外縁の点はほかの車道に入れない: 内縁（縁石の外 0.2m）から外縁の点へ進んで車道に当たれば、その縁から縁石の幅だけ手前まで
+                    // （近い交差点の角どうし・強く曲がった短い枝で外縁が島の外へ出る所。車道の縁には、その道の縁石が立つ: 歩道面は 2 本の縁石の裏の間だけ。
+                    // 車道の縁ちょうどまで出すと、縁が内へ曲がる所で、行と行を結ぶ直線が車道の上を横切って、歩道面が車道の縁に細く出る）。
                     // 両端も同じ（つながる直線の歩道の端も車道に出た分は切られる）
                     if (Cover != null)
                     {
@@ -2436,8 +3364,14 @@ namespace KaidoTool.Editor
                         {
                             Vector3 u3 = new Vector3(hv.x / dv, 0f, hv.y / dv);
                             float reach = Cover.Reach(strip[k].pos + u3 * CornerReach0, u3, dv - CornerReach0);
-                            if (reach > 0f && reach < dv - CornerReach0 - 1e-3f) { hit = p + hv / dv * (CornerReach0 + reach); clamped = true; KaidoDiag.Hit("corner.outerClamp", strip[k].pos); }
+                            if (reach < dv - CornerReach0 - 1e-3f) { hit = p + hv / dv * Mathf.Max(CornerReach0 + reach - (r.offset + 0.18f), 0f); clamped = true; KaidoDiag.Hit("corner.outerClamp", strip[k].pos); }
                         }
+                    }
+                    // 外縁は自分の縁石の裏より車道の側に置かない: そこは幅 0（外縁 = 縁石の外の点）。相手の車道が縁石 2 本分より近い所・
+                    // 外縁の折れ線が自分の縁石の線と交わる細い島で、歩道面が自分の縁石の中へ裏返って入るのを防ぐ
+                    {
+                        Vector2 back = XZ(strip[k].pos + strip[k].right * (r.offset + 0.18f));
+                        if (Vector2.Dot(hit - back, dir) < 1e-3f) hit = back;
                     }
                     lastS = s;
                     ds.Add(strip[k].distance); xs.Add(hit); outerS.Add(s);
@@ -2456,42 +3390,7 @@ namespace KaidoTool.Editor
             // 外縁の高さ: 外縁の点ごとに、そこへ結ぶ内縁（縁石＝路面の縁）の高さ（直線の歩道と同じ水平の断面）。ただし外縁は外縁に沿った長さの関数にする:
             // 扇で同じ外縁の点に集まる行はその平均（高さの違う断面が街区の角で重なると急な折れになる）、外縁の勾配は WalkOuterGrade まで（前後から均す）。
             // 両端は直線の歩道の端と同じ高さ。両端の差が外縁の長さで均せないとき（切り詰めが区間の長さで止まった）は両端を外縁に沿った長さで補間する
-            System.Func<float, float> outerDY = null;
-            if (outerS != null && outerTotal > 1e-3f && outerS.Count == strip.Count)
-            {
-                int n = strip.Count;
-                float y0 = strip[0].pos.y, y1 = strip[n - 1].pos.y;
-                var h = new float[n];
-                if (Mathf.Abs(y1 - y0) < WalkOuterGrade * outerTotal)
-                {
-                    for (int k = 0; k < n;)
-                    {
-                        int j = k; float sum = 0f;
-                        while (j < n && outerS[j] - outerS[k] < 1e-4f) sum += strip[j++].pos.y;
-                        for (int q = k; q < j; q++) h[q] = sum / (j - k);
-                        k = j;
-                    }
-                    // 両端は直線の歩道の端と同じ高さ。端と同じ外縁の点に集まる行（端を街区の角 Q まで切り詰めた扇）も同じ高さにする
-                    // （平均のままだと Q に高さの違う点が重なり、外縁に段・とがりが出る）
-                    for (int k = 0; k < n && outerS[k] - outerS[0] < 1e-4f; k++) h[k] = y0;
-                    for (int k = n - 1; k >= 0 && outerS[n - 1] - outerS[k] < 1e-4f; k--) h[k] = y1;
-                    for (int it = 0; it < 4; it++)
-                    {
-                        for (int k = 1; k < n - 1; k++) { float gl = WalkOuterGrade * (outerS[k] - outerS[k - 1]); h[k] = Mathf.Clamp(h[k], h[k - 1] - gl, h[k - 1] + gl); }
-                        for (int k = n - 2; k > 0; k--) { float gl = WalkOuterGrade * (outerS[k + 1] - outerS[k]); h[k] = Mathf.Clamp(h[k], h[k + 1] - gl, h[k + 1] + gl); }
-                    }
-                }
-                else for (int k = 0; k < n; k++) h[k] = Mathf.Lerp(y0, y1, outerS[k] / outerTotal);
-                var dds = new List<float>(); var dys = new List<float>();
-                for (int k = 0; k < n; k++) { dds.Add(strip[k].distance); dys.Add(h[k] - strip[k].pos.y); }
-                outerDY = d =>
-                {
-                    if (d <= dds[0]) return dys[0];
-                    for (int k = 0; k + 1 < dds.Count; k++)
-                        if (d <= dds[k + 1]) return Mathf.Lerp(dys[k], dys[k + 1], dds[k + 1] - dds[k] > 1e-5f ? (d - dds[k]) / (dds[k + 1] - dds[k]) : 1f);
-                    return dys[dys.Count - 1];
-                };
-            }
+            System.Func<float, float> outerDY = OuterDY(strip, outerS, outerTotal, fr.joined, fr.dyA, fr.dyB);
             // 縁石: どちらかの枝の歩道に縁石があれば縁石付きで回す。縁石の無い枝の側の端は天端を歩道面の高さに下げて（Ramp ですりつけ）、
             // 相手の段の無い歩道に段を出さずに入る
             bool curbA = CurbNear(net, A, SA), curbB = CurbNear(net, B, SB);
@@ -2598,14 +3497,16 @@ namespace KaidoTool.Editor
             var sp = net.splineContainer.Splines[A.arm.spline];
             float len = sp.GetLength();
             float d = A.arm.end ? len - dist : dist;
-            Vector3 pos, f;
+            Vector3 pos, f; bool onEdge = false;
             var cs = CenterStrips != null && A.arm.spline < CenterStrips.Length ? CenterStrips[A.arm.spline] : null;
             if (cs != null && cs.Count >= 2)
             {
                 // 直線の歩道と同じストリップの補間（スプラインの接線は分割点の間の補間と 1〜2° ずれ、継ぎ目に隙間が出る）
+                // 縁の点は帯の縁の折れ線の上（分割点の間は前後の縁の点を結ぶ直線の上。直線の歩道の押し出しと同じ所）
                 int keep = KaidoMeshBuilder.ShiftSide; KaidoMeshBuilder.ShiftSide = 0;
-                KaidoMeshBuilder.Interpolate(cs, Mathf.Clamp(d, 0f, len), out pos, out f, out _, out _);
+                KaidoMeshBuilder.Interpolate(cs, Mathf.Clamp(d, 0f, len), out pos, out f, out _, out _, (leftOfArm != A.arm.end ? -1f : 1f) * A.half);   // 枝の向きの左右 → 区間の向きの左右
                 KaidoMeshBuilder.ShiftSide = keep;
+                onEdge = true;
             }
             else
             {
@@ -2616,7 +3517,7 @@ namespace KaidoTool.Editor
             f.y = 0f; f = f.normalized;
             outward = A.arm.end ? -f : f;
             Vector3 rightOfArm = Vector3.Cross(Vector3.up, outward);
-            p = (Vector3)pos + (leftOfArm ? -rightOfArm : rightOfArm) * A.half;   // 右左折車線の枝は広がった幅
+            p = onEdge ? pos : (Vector3)pos + (leftOfArm ? -rightOfArm : rightOfArm) * A.half;   // 右左折車線の枝は広がった幅
         }
 
         static Vector2 XZ(Vector3 v) => new Vector2(v.x, v.z);
@@ -2659,10 +3560,13 @@ namespace KaidoTool.Editor
             return poly[poly.Count - 1];
         }
 
-        /// <summary>点 p から向き dir へ伸ばした半直線が折れ線 poly に最初に当たる点（当たらなければ null）。</summary>
-        static Vector2? RayHit(Vector2 p, Vector2 dir, List<Vector2> poly)
+        /// <summary>角の歩道の内縁の点から外縁へ引く線が、歩道の幅をこの長さ (m) まで越えて当たるのは許す（数え方の誤差の分）。</summary>
+        const float RayPast = 0.02f;
+
+        /// <summary>点 p から向き dir へ伸ばした半直線が折れ線 poly に最初に当たる点（max より手前で当たらなければ null）。</summary>
+        static Vector2? RayHit(Vector2 p, Vector2 dir, List<Vector2> poly, float max = float.MaxValue)
         {
-            Vector2? best = null; float bestT = float.MaxValue;
+            Vector2? best = null; float bestT = max;
             for (int i = 0; i + 1 < poly.Count; i++)
             {
                 Vector2 a = poly[i], e = poly[i + 1] - a;
@@ -3153,13 +4057,7 @@ namespace KaidoTool.Editor
             }
             if (m > 2)
             {
-                var col = new Vector3[m];
-                for (int k = 0; k < pn; k++)
-                {
-                    for (int i = 0; i < m; i++) col[i] = P[i, k];
-                    KaidoMeshBuilder.Unfold(col, F);
-                    for (int i = 0; i < m; i++) P[i, k] = col[i];
-                }
+                UnfoldColumns(strip, ds, F, lat, follow, P, poly);
                 // 断面の中でも、となりの点から MinStep 未満の点は重ねる（外縁を詰めた所・角の歩道で点が寄った所。間の帯が細長い三角形の列になる）
                 for (int i = 0; i < m; i++)
                     for (int k = 1; k < pn; k++)
@@ -3184,7 +4082,12 @@ namespace KaidoTool.Editor
                     float u = ds[i] / uvLen;
                     int a = b.Add(P[i, k], To3(nA, i), new Vector2(u, perim / uvLen));
                     int c = b.Add(P[i, k2], To3(nB, i), new Vector2(u, (perim + elen) / uvLen));
-                    if (i > 0) b.Quad(pa, a, c, pb, To3(en[k], i), subs[k]);
+                    if (i > 0)
+                    {
+                        if (Turned(P[i - 1, k], P[i, k], P[i, k2], P[i - 1, k2], en[k], sgn, To3(en[k], i), out var real))
+                            b.Quad(b.Add(P[i - 1, k], real, b.uv[pa]), b.Add(P[i, k], real, b.uv[a]), b.Add(P[i, k2], real, b.uv[c]), b.Add(P[i - 1, k2], real, b.uv[pb]), real, subs[k]);
+                        else b.Quad(pa, a, c, pb, To3(en[k], i), subs[k]);
+                    }
                     pa = a; pb = c;
                 }
                 perim += elen;
@@ -3196,6 +4099,7 @@ namespace KaidoTool.Editor
             {
                 int i = end == 0 ? 0 : m - 1;
                 Vector3 nrm = end == 0 ? -F[i] : F[i];
+                if (CapFlipped(P, i, poly, R[i] * sgn)) nrm = -nrm;
                 int start = b.v.Count;
                 for (int k = 0; k < pn; k++) b.Add(P[i, k], nrm, poly[k] / uvLen);
                 for (int t = 0; t + 2 < tris.Count; t += 3) b.Tri(start + tris[t], start + tris[t + 1], start + tris[t + 2], nrm, capSub);
@@ -4338,34 +5242,63 @@ namespace KaidoTool.Editor
             float maxX = float.MinValue, minX = float.MaxValue; foreach (var q in poly) { maxX = Mathf.Max(maxX, q.x); minX = Mathf.Min(minX, q.x); }
             if (outer != null)
             {
+                // 同じ距離の上限は 1 回だけ求める（行の追加と断面で同じ距離を何度も引く。上限は縁の格子を引くので重い）
+                var rawOuter = outer; var memo = new Dictionary<float, Outer>();
+                outer = x => { if (!memo.TryGetValue(x, out var o)) memo[x] = o = rawOuter(x); return o; };
                 // 外縁を詰める所は 1.5m ごとに分割点を足す（突き合わせの線をなめらかに）
-                var fine = new List<float>();
+                ds = FineRows(ds, outer, maxX);
+                ds = JoinRows(ds, outer);
+                ds = SwitchRows(ds, outer);
+                // 突き合わせの始まりと終わり・段の始まりと終わり（となりの行と状態が違う所）は、変わり目ちょうどにも行を置く。変わり目は中間線の上の決まった点
+                // （すき間を埋める限界の幅になる点・高さの差が Level になる点）なので、両側の歩道が同じ点で突き合わせを終え、同じ点から段を始める。
+                // 行の位置のままだと変わり目が両側で最大 1 行ずれ、片方だけ突き合わせた（外側の壁が無く、受けが外に出た）所や、高さの合わない所が残る
+                int State(Outer o) => !o.joined ? 0 : o.step < -StepEps ? 2 : o.step > StepEps ? 3 : 1;   // 0 突き合わせなし、1 同じ高さ、2 自分が高い段、3 自分が低い段
+                var exact = new List<float>();
                 for (int i = 0; i < ds.Count; i++)
                 {
-                    fine.Add(ds[i]);
+                    exact.Add(ds[i]);
                     if (i + 1 >= ds.Count) break;
-                    float a = ds[i], c = ds[i + 1];
-                    bool Same(float x) => Mathf.Abs(0.18f + outer(x).w - maxX) <= 0.01f;
-                    if (Same(a) && Same(c) && Same((a + c) * 0.5f)) continue;
-                    int n = Mathf.CeilToInt((c - a) / 1.5f);
-                    for (int j = 1; j < n; j++) fine.Add(a + (c - a) * j / n);
+                    int s0 = State(outer(ds[i])), s1 = State(outer(ds[i + 1]));
+                    float from0 = ds[i], last = ds[i];
+                    for (int guard = 0; guard < 4 && s0 != s1; guard++)   // 行の間に変わり目が続けてあれば順に
+                    {
+                        float lo = from0, hi = ds[i + 1];
+                        for (int it = 0; it < 20 && hi - lo > 1e-3f; it++) { float mid = (lo + hi) * 0.5f; if (State(rawOuter(mid)) == s0) lo = mid; else hi = mid; }
+                        int sh = hi >= ds[i + 1] ? s1 : State(rawOuter(hi));
+                        // 行は、突き合わせている側の端・段の無い側の端に置く
+                        float dj = s0 == 0 ? hi : sh == 0 ? lo : s0 == 1 ? lo : sh == 1 ? hi : lo;
+                        if (dj - last > 0.01f && ds[i + 1] - dj > 0.01f) { exact.Add(dj); last = dj; }
+                        from0 = hi; s0 = sh;
+                    }
                 }
-                ds = fine;
+                ds = exact;
             }
             int m = ds.Count, pn = poly.Length;
             var P = new Vector3[m, pn];
             var F = new Vector3[m];
-            var J = new bool[m];   // 相手の歩道と突き合わせている（外側の壁を作らない）
+            var J = new bool[m];   // 相手の歩道と突き合わせている（同じ高さか自分が低ければ、外側の壁を作らない）
+            var Sf = new bool[m];  // 折り返した自分の列と突き合わせている（継ぎ目の行。列の輪を切るとき、継ぎ目の線の行きと帰りを輪とみなさない）
+            var S = new float[m];  // 外縁の先の相手の歩道面 − 自分の外縁の高さ（負なら自分が高い段: 外側の壁を相手の面の下まで下げる）
+            int kSkirt = -1;       // 断面の外縁の下の点（段の所で下げる点）
+            if (outer != null && !shiftAll)
+            {
+                int kTop = -1;
+                for (int k = 0; k < pn; k++)
+                    if (poly[k].x >= maxX - 1e-3f) { if (kSkirt < 0 || poly[k].y < poly[kSkirt].y) kSkirt = k; if (kTop < 0 || poly[k].y > poly[kTop].y) kTop = k; }
+                if (kSkirt >= 0 && poly[kTop].y - poly[kSkirt].y < 1e-3f) kSkirt = -1;   // 外縁に壁の無い断面
+            }
             for (int i = 0; i < m; i++)
             {
-                KaidoMeshBuilder.Interpolate(strip, ds[i], out var pos, out var fwd, out var right, out _);
+                // pos は横へ lat の線の上（分割点の間は前後を結ぶ直線の上。車道の縁に沿う物が車道の縁の折れ線から離れない）。断面はそこから横へ
+                KaidoMeshBuilder.Interpolate(strip, ds[i], out var pos, out var fwd, out var right, out _, lat);
                 F[i] = fwd;
                 float tt = polyEnd != null ? Mathf.InverseLerp(from, to, ds[i]) : 0f;
                 float cap = float.MaxValue, dy = 0f;
                 if (outer != null)
                 {
                     var o = outer(ds[i]);
-                    if (Mathf.Abs(0.18f + o.w - maxX) > 0.01f) { cap = 0.18f + o.w; dy = o.dy; J[i] = o.joined; }
+                    // 突き合わせた行は、中間線までの幅がたまたま決まった幅と同じでも突き合わせ（高さの補正・外側の壁なし）として扱う
+                    if (o.joined || o.dy != 0f || o.step != 0f || Mathf.Abs(0.18f + o.w - maxX) > 0.01f) { cap = 0.18f + o.w; dy = o.dy; J[i] = o.joined; S[i] = o.step; Sf[i] = o.joined && o.self; }
                 }
                 // 外縁の位置を直接指定されたら（角の歩道の外側を街区の角まで）、外縁だけでなく縁石の外から外縁までの途中の点（すりつけ）も、
                 // 縁石の外の点と外縁を結ぶ線の上に置く。横向きのままだと、外縁が横向きの先に無い所（鋭角の角の扇）で途中の点が相手の車道にはみ出す
@@ -4375,12 +5308,20 @@ namespace KaidoTool.Editor
                     Vector2 q = polyEnd != null ? Vector2.Lerp(polyStart[k], polyEnd[k], tt) : poly[k];
                     bool outerV = q.x >= maxX - 1e-3f;
                     if (shiftAll) { if (cap < float.MaxValue) q.x += cap - maxX; q.y += dy; }
-                    else if (outerV) { q.y += dy; if (cap < float.MaxValue) q.x = cap; }   // 外縁: 相手との中間線・平均の高さへ（広げることもある）
-                    else if (q.x > cap) q.x = cap;
-                    P[i, k] = pos + right * (lat + sgn * q.x) + Vector3.up * q.y;
+                    else
+                    {
+                        // 外縁: 相手との中間線・平均の高さへ（広げることもある）。外縁より外に出る途中の点（すりつけの点）は外縁に重ねる。
+                        // 高さの補正は、断面の付け根から外縁へ比例して配る（角の歩道と同じ配り方。外縁の点だけ上げ下げすると、すりつけの点が外縁に重なる細い島で
+                        // 外縁に縦の段ができ、角の歩道との継ぎ目でも断面が合わない）
+                        if (outerV ? cap < float.MaxValue : q.x > cap) q.x = cap;
+                        float span = (cap < float.MaxValue ? cap : maxX) - minX;
+                        q.y += dy * (span > 1e-4f ? Mathf.Clamp01((q.x - minX) / span) : 1f);
+                        if (k == kSkirt && S[i] < 0f) q.y += S[i];   // 段の高い側: 外側の壁の下端を、相手の歩道面から自分の壁と同じ深さまで下げる
+                    }
+                    P[i, k] = pos + right * (sgn * q.x) + Vector3.up * q.y;
                     if (oxz.HasValue && q.x > minX + 1e-3f)
                     {
-                        Vector3 c = pos + right * (lat + sgn * minX);
+                        Vector3 c = pos + right * (sgn * minX);
                         float f = maxX - minX < 1e-4f ? 1f : Mathf.Clamp01((q.x - minX) / (maxX - minX));   // 外縁を詰めた（cap）分も同じ線の上で縮む
                         P[i, k].x = Mathf.Lerp(c.x, oxz.Value.x, f); P[i, k].z = Mathf.Lerp(c.z, oxz.Value.y, f);
                     }
@@ -4389,19 +5330,13 @@ namespace KaidoTool.Editor
             }
             // 急カーブの内側で断面の点の列が折り返してできた輪を切り落とす（路面の縁と同じ）
             {
-                var col = new Vector3[m];
-                for (int k = 0; k < pn; k++)
-                {
-                    for (int i = 0; i < m; i++) col[i] = P[i, k];
-                    KaidoMeshBuilder.Unfold(col, F);
-                    for (int i = 0; i < m; i++) P[i, k] = col[i];
-                }
+                UnfoldColumns(strip, ds, F, lat, follow, P, poly, Sf);
                 // 断面の中でも、となりの点から MinStep 未満の点は重ねる（外縁を詰めた所・角の歩道で点が寄った所。間の帯が細長い三角形の列になる）
                 for (int i = 0; i < m; i++)
                     for (int k = 1; k < pn; k++)
                         if ((P[i, k] - P[i, k - 1]).sqrMagnitude < KaidoMeshBuilder.MinStep * KaidoMeshBuilder.MinStep) P[i, k] = P[i, k - 1];
             }
-            if (OwnRows(ds, from, to, out int r0, out m)) { ds = ds.GetRange(r0, m); P = Take(P, r0, m); F = Take(F, r0, m); J = Take(J, r0, m); }
+            if (OwnRows(ds, from, to, out int r0, out m)) { ds = ds.GetRange(r0, m); P = Take(P, r0, m); F = Take(F, r0, m); J = Take(J, r0, m); S = Take(S, r0, m); }
             // 実際に残った範囲（kept があれば）: 断面のいちばん上の点が全部、前の行から進んでいる行の間（急カーブの内側で潰れた所は除く）
             if (kept != null)
             {
@@ -4432,6 +5367,9 @@ namespace KaidoTool.Editor
                 if (smoothAngle > 0f && Vector2.Angle(en[edge], en[other]) < smoothAngle) return (en[edge] + en[other]).normalized;
                 return en[edge];
             }
+            // 突き合わせの端（この範囲のすぐ外が突き合わせでない）かどうか
+            bool jPrev = true, jNext = true;
+            if (outer != null && m > 0) { jPrev = outer(ds[0] - 0.01f).joined; jNext = outer(ds[m - 1] + 0.01f).joined; }
             // 側面: 断面の辺ごとに帯
             float perim = 0f;
             for (int k = 0; k < pn; k++)
@@ -4452,13 +5390,93 @@ namespace KaidoTool.Editor
                     Vector3 nb = (right * (sgn * nB.x) + Vector3.up * nB.y).normalized;
                     float u = (ds[i] - from) / uvLen;
                     bool top = planar && PlanarTop && nrm.y > 0.7f;   // 上を向いた面は真上から投影（planar = false なら道路に沿った UV）
-                    int a = b.Add(P[i, k], na, top ? new Vector2(P[i, k].x, P[i, k].z) / uvLen : new Vector2(u, perim / uvLen));
-                    int c = b.Add(P[i, k2], nb, top ? new Vector2(P[i, k2].x, P[i, k2].z) / uvLen : new Vector2(u, (perim + elen) / uvLen));
-                    bool hidden = outerFace && J[i] && i > 0 && J[i - 1];   // 突き合わせた所の外側の壁は作らない
-                    if (i > 0 && !hidden) b.Quad(prevA, a, c, prevB, nrm, sub);   // 巻き方向は面の法線で決める
+                    float va = perim / uvLen, vc = (perim + elen) / uvLen;
+                    if (outerFace && S[i] < 0f) { if (k == kSkirt) va += S[i] / uvLen; else if (k2 == kSkirt) vc -= S[i] / uvLen; }   // 下げた壁は下げた分だけ模様を続ける
+                    int a = b.Add(P[i, k], na, top ? new Vector2(P[i, k].x, P[i, k].z) / uvLen : new Vector2(u, va));
+                    int c = b.Add(P[i, k2], nb, top ? new Vector2(P[i, k2].x, P[i, k2].z) / uvLen : new Vector2(u, vc));
+                    // 突き合わせた所の外側の壁は作らない。ただし突き合わせの端の 1 区間（となりの区間が突き合わせでない）は作る: 突き合わせを終える点は
+                    // 両側の歩道がそれぞれ求めるので、相手がわずかに手前で離れると、壁の無い所から歩道の中が見える。段の高い側（どちらかの行で自分が高い）も作る
+                    bool hidden = outerFace && J[i] && i > 0 && J[i - 1] && (i >= 2 ? J[i - 2] : jPrev) && (i + 1 < m ? J[i + 1] : jNext) && S[i] > -StepEps && S[i - 1] > -StepEps;
+                    if (i > 0 && !hidden)
+                    {
+                        // 巻き方向は面の法線で決める。列が横へ回り込んだ所は、面の向きを列の進む向きから立て直し、その面だけの頂点で作る（陰影も面の向き）
+                        if (Turned(P[i - 1, k], P[i, k], P[i, k2], P[i - 1, k2], n2, sgn, nrm, out var real))
+                            b.Quad(b.Add(P[i - 1, k], real, b.uv[prevA]), b.Add(P[i, k], real, b.uv[a]), b.Add(P[i, k2], real, b.uv[c]), b.Add(P[i - 1, k2], real, b.uv[prevB]), real, sub);
+                        else b.Quad(prevA, a, c, prevB, nrm, sub);
+                    }
                     prevA = a; prevB = c;
                 }
                 perim += elen;
+            }
+            // 相手の歩道と突き合わせた外縁（同じ高さか自分が低い所）には、相手の歩道面（段なら相手の壁）の下へもぐる受けを付ける。突き合わせの線（中間線）は曲がった道では曲線で、
+            // 両側の歩道がそれぞれの分割点で折れ線にするので、間に幅数 mm の隙間ができて真上から下が透ける。受けは外縁から LipDrop 下がって、
+            // 自分の歩道面と同じ傾きで LipWidth 先へ延ばした面（相手の面の下。同じ材質なので、隙間からは同じ舗装が見える）。
+            // 手前へも LipInset だけ延ばして、内側の縁を自分の面の下に入れる: 縁が外縁の真下にあると、隙間の底に面の切れ目（縁）が見える
+            if (outer != null && !shiftAll)
+            {
+                int kt = -1, kp = -1;   // 外縁の上の点と、その手前の上の点
+                for (int k = 0; k < pn; k++) if (poly[k].x >= maxX - 1e-3f && (kt < 0 || poly[k].y > poly[kt].y)) kt = k;
+                if (kt >= 0) foreach (int k in new[] { (kt + 1) % pn, (kt - 1 + pn) % pn }) if (poly[k].x < maxX - 1e-3f && (kp < 0 || poly[k].y > poly[kp].y)) kp = k;
+                int kr = -1;            // 付け根の上の点
+                for (int k = 0; k < pn; k++) if (poly[k].x <= minX + 1e-3f && (kr < 0 || poly[k].y > poly[kr].y)) kr = k;
+                // 受けを付ける行: 行の横向き（外縁の手前の上の点から外縁へ）と、その向きの面の傾き
+                var lipOn = new bool[m]; var lipLat = new Vector3[m]; var lipSlope = new float[m];
+                for (int i = 0; i < m && kp >= 0; i++)
+                {
+                    if (!J[i] || S[i] < -StepEps) continue;   // 段の高い側は壁（受けを付けると壁から出っ張る）
+                    Vector3 hv = P[i, kt] - P[i, kp];
+                    float rise = hv.y; hv.y = 0f; float hl = hv.magnitude;
+                    if (hl < 0.01f) { KaidoMeshBuilder.Interpolate(strip, ds[i], out _, out _, out var rt, out _); hv = rt * sgn; hv.y = 0f; hl = hv.magnitude; rise = 0f; }
+                    if (hl < 1e-4f) continue;
+                    lipOn[i] = true; lipLat[i] = hv / hl; lipSlope[i] = rise / hl;
+                }
+                // 受けは、外縁の折れ線を外へ LipWidth ずらした帯: 延ばす向きは外縁の線に直角（前後の線分の平均）で、行の横向きの側。
+                // 行の横向きに延ばすと、継ぎ目が行に斜めの所（車道の縁の角の二等分線に沿う継ぎ目）で、受けの端が鋭くとがる
+                float minStep2 = KaidoMeshBuilder.MinStep * KaidoMeshBuilder.MinStep;
+                Vector3 SegN(Vector3 a2, Vector3 c2, Vector3 la)
+                {
+                    Vector3 t = c2 - a2; t.y = 0f;
+                    if (t.sqrMagnitude < minStep2) return Vector3.zero;
+                    Vector3 n = new Vector3(-t.z, 0f, t.x).normalized;
+                    return Vector3.Dot(n, la) < 0f ? -n : n;
+                }
+                int prevA = -1, prevB = -1, prevW0 = -1, prevW1 = -1; Vector3 prevSide = default, prevO = default; bool prevWide = false;
+                for (int i = 0; i < m; i++)
+                {
+                    if (!lipOn[i]) { prevA = prevB = -1; continue; }
+                    Vector3 o = P[i, kt];
+                    Vector3 nP = Vector3.zero, nN = Vector3.zero;
+                    for (int j = i - 1; j >= 0 && lipOn[j]; j--) { Vector3 n1 = SegN(P[j, kt], o, lipLat[j] + lipLat[i]); if (n1 != Vector3.zero) { nP = n1; break; } }
+                    for (int j = i + 1; j < m && lipOn[j]; j++) { Vector3 n1 = SegN(o, P[j, kt], lipLat[j] + lipLat[i]); if (n1 != Vector3.zero) { nN = n1; break; } }
+                    // 外縁の線がこの行で折り返す所（折り返した自分の列との継ぎ目の先端: 手前の足の線が来て、先の足の線が同じ所を戻る）は、前後の線分で
+                    // 延ばす向きが逆になる。平均すると向きが決まらず、受けが線に沿ってねじれるので、前の区間はここで終え、次の区間を後の線分の向きで始める
+                    bool turn = nP != Vector3.zero && nN != Vector3.zero && Vector3.Dot(nP, nN) < 0f;
+                    Vector3 side = turn ? nP : nP + nN;
+                    if (side.sqrMagnitude < 1e-6f) side = lipLat[i]; else side.Normalize();
+                    // 面の幅が 0 の行（面が外縁の 1 点に集まる所。継ぎ目が車道の縁の角で終わる所）も、ほかの行と同じ帯のまま終える（端は縁石の下）。
+                    // 外縁の点へ集めると、受けがその点へ向かって細り、縁が継ぎ目の線どうしの間の細い隙間の中に出る
+                    Vector3 o2 = o + Vector3.down * LipDrop;
+                    bool top = planar && PlanarTop;
+                    float u = (ds[i] - from) / uvLen;
+                    int w0, w1, a, c;
+                    void Row()
+                    {
+                        Vector3 reach = side + Vector3.up * (lipSlope[i] * Mathf.Max(0f, Vector3.Dot(side, lipLat[i])));
+                        Vector3 q = o2 + reach * LipWidth, q0 = o2 - reach * LipInset;
+                        w0 = b.Add(o, side, new Vector2(u, 0f)); w1 = b.Add(o2, side, new Vector2(u, LipDrop / uvLen));
+                        a = b.Add(q0, Vector3.up, top ? new Vector2(q0.x, q0.z) / uvLen : new Vector2(u, -LipInset / uvLen));
+                        c = b.Add(q, Vector3.up, top ? new Vector2(q.x, q.z) / uvLen : new Vector2(u, LipWidth / uvLen));
+                    }
+                    Row();
+                    // 外縁が進んでいない所（急カーブの内側で行が 1 点に集まった所）には付けない: 外縁の線が無いので隙間も無く、付けると、その 1 点のまわりに
+                    // 行の向きごとの受けが扇になって、相手の面の無い側にも出る
+                    bool moved = prevA >= 0 && new Vector2(o.x - prevO.x, o.z - prevO.z).sqrMagnitude >= minStep2;
+                    // 面のある区間にだけ付ける: 前の行もこの行も幅 0（歩道面が無く、縁石どうしが接している所）には、隠す隙間も、かぶさる相手の面も無い
+                    bool wide = kr >= 0 && new Vector2(o.x - P[i, kr].x, o.z - P[i, kr].z).sqrMagnitude >= minStep2;
+                    if (moved && (wide || prevWide)) { b.Quad(prevW0, w0, w1, prevW1, (side + prevSide).normalized, sub); b.Quad(prevA, a, c, prevB, Vector3.up, sub); }
+                    if (turn) { side = nN; Row(); }
+                    prevA = a; prevB = c; prevW0 = w0; prevW1 = w1; prevSide = side; prevO = o; prevWide = wide;
+                }
             }
             if (!caps) return;
             // 蓋: 凸多角形を扇で
@@ -4466,6 +5484,8 @@ namespace KaidoTool.Editor
             {
                 int i = end == 0 ? 0 : m - 1;
                 Vector3 nrm = end == 0 ? -F[i] : F[i];
+                KaidoMeshBuilder.Interpolate(strip, ds[i], out _, out _, out var capRight, out _);
+                if (CapFlipped(P, i, poly, capRight * sgn)) nrm = -nrm;
                 int c0 = b.Add(P[i, 0], nrm, Vector2.zero);
                 int prev = b.Add(P[i, 1], nrm, Vector2.zero);
                 for (int k = 2; k < pn; k++)
@@ -4475,6 +5495,474 @@ namespace KaidoTool.Editor
                     prev = cur;
                 }
             }
+        }
+
+        /// <summary>
+        /// 折り返した自分の列との継ぎ目で、相手の足が跳ぶ所（中間線の枝の分かれ目: 3 本の縁から等距離の点）にも行を置く。
+        /// 行の間で相手が替わると、外縁の折れ線が分かれ目を通らずに近道して、分かれ目の角が三角に抜ける。押し出しと、外縁の高さの均しが同じ行を使う。
+        /// </summary>
+        static List<float> SwitchRows(List<float> ds, System.Func<float, Outer> outer)
+        {
+            var res = new List<float>(ds);
+            for (int i = 0; i + 1 < res.Count; i++)
+                for (int pass = 0; pass < 8; pass++)   // 行の間に跳ぶ所がいくつあっても全部に行を置く: 置いたら、その手前の間をもう一度調べる
+                {
+                    Outer a = outer(res[i]), c = outer(res[i + 1]);
+                    if (!(a.joined && a.self && c.joined && c.self)) break;
+                    if (Mathf.Abs(a.pd - c.pd) < (res[i + 1] - res[i]) * 3f + 1f) break;
+                    float lo = res[i], hi = res[i + 1];
+                    for (int it = 0; it < 16 && hi - lo > 2e-3f; it++)
+                    {
+                        float mid = (lo + hi) * 0.5f; var o = outer(mid);
+                        if (o.joined && o.self && Mathf.Abs(o.pd - a.pd) <= Mathf.Abs(o.pd - c.pd)) lo = mid; else hi = mid;
+                    }
+                    if (!(lo - res[i] > 0.01f && res[i + 1] - lo > 0.01f)) break;
+                    res.Insert(i + 1, lo);
+                }
+            return res;
+        }
+
+        /// <summary>
+        /// 突き合わせの始まりと終わり（となりの行と、突き合わせているかどうかが違う所）は、変わり目ちょうど（突き合わせている側の端）にも行を置く。
+        /// 変わり目は中間線の上の決まった点（残す穴の縁が中間線と出会う点）なので、両側の歩道が同じ点で突き合わせを終える。
+        /// 押し出しと、外縁の高さの均しが同じ行を使う（均しの表に無いと、その点の高さが両側でそれぞれ前後の行の間の値になり、同じ点なのに高さがずれる）。
+        /// </summary>
+        static List<float> JoinRows(List<float> ds, System.Func<float, Outer> outer)
+        {
+            var res = new List<float>();
+            for (int i = 0; i < ds.Count; i++)
+            {
+                res.Add(ds[i]);
+                if (i + 1 >= ds.Count) break;
+                bool j0 = outer(ds[i]).joined;
+                if (j0 == outer(ds[i + 1]).joined) continue;
+                float lo = ds[i], hi = ds[i + 1];
+                for (int it = 0; it < 20 && hi - lo > 1e-3f; it++) { float mid = (lo + hi) * 0.5f; if (outer(mid).joined == j0) lo = mid; else hi = mid; }
+                float dj = j0 ? lo : hi;
+                if (dj - ds[i] > 0.01f && ds[i + 1] - dj > 0.01f) res.Add(dj);
+            }
+            return res;
+        }
+
+        /// <summary>行の並び ds に、外縁を詰める所（決まった幅 maxX でない・突き合わせている）だけ 1.5m ごとの分割点を足す。押し出しと、外縁の高さの均し（LevelOuter）が同じ行を使う。</summary>
+        static List<float> FineRows(List<float> ds, System.Func<float, Outer> outer, float maxX)
+        {
+            var fine = new List<float>();
+            bool Same(float x) { var o = outer(x); return !o.joined && Mathf.Abs(0.18f + o.w - maxX) <= 0.01f; }
+            for (int i = 0; i < ds.Count; i++)
+            {
+                fine.Add(ds[i]);
+                if (i + 1 >= ds.Count) break;
+                float a = ds[i], c = ds[i + 1];
+                if (Same(a) && Same(c) && Same((a + c) * 0.5f)) continue;
+                int n = Mathf.CeilToInt((c - a) / 1.5f);
+                for (int j = 1; j < n; j++) fine.Add(a + (c - a) * j / n);
+            }
+            return fine;
+        }
+
+        /// <summary>突き合わせた歩道の外縁の受け（相手の面の下へもぐる分）の幅と、相手の面からの下がり (m)。下がりは、上にかぶさる面で隠れた面とみなす 3cm より大きくする。</summary>
+        const float LipWidth = 0.02f, LipDrop = 0.04f;
+        /// <summary>受けを自分の歩道面の下へ入れる幅 (m)。受けの全体の幅（LipWidth と合わせて 3cm）は変えない: 継ぎ目の線の上にある相手の面の辺が、受けの帯の中を深く通らない幅。</summary>
+        const float LipInset = 0.01f;
+
+        /// <summary>
+        /// 列の輪切り（KaidoMeshBuilder.Unfold）に渡す、帯の本当の端の切り口。行の並び ds の端が帯の端（行き止まり・交差点の切り口）なら、
+        /// far = 付け根の線（横へ lat）を中心線で折り返した点（道路の反対側の縁の上）、near = 付け根の線がその端で着く点（付け根の線も同じ規則で輪を切ったあと）。
+        /// 範囲が帯の途中で終わる端・切らずに通す継ぎ目の先へ延ばした端は null（その切り口は帯の境界ではない）。F = 行ごとの進行方向。
+        /// </summary>
+        static void EndCuts(List<Sample> strip, List<float> ds, Vector3[] F, float lat, out Vector3? farA, out Vector3? farB, out Vector3? nearA, out Vector3? nearB)
+        {
+            farA = farB = nearA = nearB = null;
+            int m = ds.Count;
+            if (m < 4 || Mathf.Abs(lat) < 1e-3f) return;
+            bool a = Mathf.Abs(ds[0] - strip[0].distance) < 0.05f, b = Mathf.Abs(ds[m - 1] - strip[strip.Count - 1].distance) < 0.05f;
+            if (!a && !b) return;
+            var root = new Vector3[m];
+            for (int i = 0; i < m; i++) KaidoMeshBuilder.Interpolate(strip, ds[i], out root[i], out _, out _, out _, lat);
+            Vector3 Far(int i) { KaidoMeshBuilder.Interpolate(strip, ds[i], out var cen, out _, out _, out _); return cen * 2f - root[i]; }
+            if (a) farA = Far(0);
+            if (b) farB = Far(m - 1);
+            KaidoMeshBuilder.Unfold(root, F, farA, farB);
+            if (a) nearA = root[0];
+            if (b) nearB = root[m - 1];
+        }
+
+        /// <summary>
+        /// 端の切り口を帯の境界として扱うのは、断面のいちばん外の列 outerCol が、切り口のうち相手の足の車道に面した所（付け根の線の終点 near より道路の側）を
+        /// 横切って帯の中へ入るときだけ（折り返した先の足の行き止まりが、自分の歩道の中に口を開けている）。そうでない端は far / near を null にする。
+        /// いちばん外の列が相手の歩道の側しか横切らないのは、並んで走る 2 本の足の片方が先に終わっているだけ（列は入れ替わったまま並ぶ。
+        /// 中間線で分け合う側の受け持ちで、ここで切ると帯の全部が 1 点に寄る）。
+        /// </summary>
+        static void RoadEndCuts(Vector3[] outerCol, Vector3[] F, ref Vector3? farA, ref Vector3? farB, ref Vector3? nearA, ref Vector3? nearB)
+        {
+            if (!farA.HasValue && !farB.HasValue) return;
+            var col = (Vector3[])outerCol.Clone();
+            var loops = new List<(float from, float to)>();
+            KaidoMeshBuilder.Unfold(col, F, farA, farB, loops);
+            bool OnRoad(Vector3 h, Vector3 near, Vector3 far)
+            {
+                Vector3 c = far - near; c.y = 0f;
+                float len = c.magnitude;
+                return len > 1e-4f && ((h.x - near.x) * c.x + (h.z - near.z) * c.z) / len > 1e-3f;
+            }
+            bool a = false, b = false;
+            foreach (var (from, to) in loops)
+            {
+                if (float.IsNegativeInfinity(from)) a = OnRoad(col[0], nearA.Value, farA.Value);
+                if (float.IsPositiveInfinity(to)) b = OnRoad(col[col.Length - 1], nearB.Value, farB.Value);
+            }
+            if (!a) { farA = null; nearA = null; }
+            if (!b) { farB = null; nearB = null; }
+        }
+
+        /// <summary>
+        /// 断面の点の列（P[行, 断面の点]）ごとに、折り返してできた輪を切る（路面の縁と同じ KaidoMeshBuilder.Unfold）。
+        /// 帯の本当の端（行き止まり・交差点の切り口）の切り口も帯の境界: 折り返した先の足が短くて、列どうしが交わる前に足が端で終わっている所は、端の切り口で切る。
+        /// </summary>
+        static void UnfoldColumns(List<Sample> strip, List<float> ds, Vector3[] F, float lat, bool follow, Vector3[,] P, Vector2[] poly, bool[] seam = null)
+        {
+            int m = ds.Count, pn = poly.Length;
+            var col = new Vector3[m];
+            Vector3? farA = null, farB = null, nearA = null, nearB = null;
+            if (follow) EndCuts(strip, ds, F, lat, out farA, out farB, out nearA, out nearB);
+            if (farA.HasValue || farB.HasValue)
+            {
+                // いちばん外の列: 歩道（縁石と歩道面）は歩道の決まった幅の外縁（縁石も歩道面も同じ答えにする。外縁の上限の Loops と同じ列）、ほかは断面の外の端
+                if (endCutReach > 0f)
+                    for (int i = 0; i < m; i++)
+                    {
+                        KaidoMeshBuilder.Interpolate(strip, ds[i], out var pos, out _, out var right, out _, lat);
+                        col[i] = pos + right * (Mathf.Sign(lat) * endCutReach);
+                    }
+                else
+                {
+                    int kOut = 0;
+                    for (int k = 1; k < pn; k++) if (poly[k].x > poly[kOut].x) kOut = k;
+                    for (int i = 0; i < m; i++) col[i] = P[i, kOut];
+                }
+                RoadEndCuts(col, F, ref farA, ref farB, ref nearA, ref nearB);
+            }
+            // 鼻先の行（車道の縁で決めた丸い鼻先）: その行の車道の縁の点と、沿道の側への向き
+            KaidoMeshBuilder.EdgeNose[] rowNose = null; Vector3[] edge = null, lt = null;
+            if (follow && noseHalf >= 0f && Mathf.Abs(lat) > 1e-3f)
+            {
+                int side = lat < 0f ? -1 : 1;
+                var noses = KaidoMeshBuilder.EdgeNoses(strip, side, noseHalf);
+                if (noses.Count > 0)
+                    for (int i = 0; i < m; i++)
+                        foreach (var q in noses)
+                        {
+                            if (!q.Has(ds[i])) continue;
+                            rowNose ??= new KaidoMeshBuilder.EdgeNose[m]; edge ??= new Vector3[m]; lt ??= new Vector3[m];
+                            rowNose[i] = q;
+                            KaidoMeshBuilder.Interpolate(strip, ds[i], out edge[i], out _, out var right, out _, side * noseHalf);
+                            right.y = 0f; lt[i] = right.normalized * side;
+                            break;
+                        }
+            }
+            // 継ぎ目の行がある帯: 列ごとに、継ぎ目の上にある点（その行の外縁と同じ位置の点）だけを継ぎ目として扱う（付け根の側の列の輪は今まで通り切る）。
+            // 付け根の列と同じ位置の点（幅 0 の行は全部の列がそう）は、付け根の列を切った結果と同じ所へ置く: 列ごとに切ると、継ぎ目につながる列だけ輪が閉じない
+            bool anySeam = false;
+            if (seam != null) for (int i = 0; i < m && !anySeam; i++) anySeam = seam[i];
+            int kRoot = 0, kOuter = 0;
+            for (int k = 1; k < pn; k++) { if (poly[k].x < poly[kRoot].x - 1e-4f) kRoot = k; if (poly[k].x > poly[kOuter].x + 1e-4f) kOuter = k; }
+            Vector3[] rawRoot = null, rawOut = null, rootU = null; bool[] seamK = null, same = null;
+            int rootHitA = -1, rootHitB = -1;   // 付け根の列を端の切り口で切った行
+            if (anySeam)
+            {
+                rawRoot = new Vector3[m]; rawOut = new Vector3[m]; seamK = new bool[m]; same = new bool[m];
+                for (int i = 0; i < m; i++) { rawRoot[i] = P[i, kRoot]; rawOut[i] = P[i, kOuter]; }
+            }
+            bool SameXZ(Vector3 a, Vector3 b) => Mathf.Abs(a.x - b.x) < 1e-4f && Mathf.Abs(a.z - b.z) < 1e-4f;
+            bool[] deep = rowNose != null ? new bool[m] : null;
+            float[] ins = rowNose != null ? new float[m] : null;
+            var loops = farA.HasValue || farB.HasValue || rowNose != null ? new List<(float from, float to)>() : null;
+            int[] hitA = null, hitB = null;   // 端の切り口で切った列: 切った点のある行（切っていなければ -1）
+            int[] NoHits() { var r = new int[pn]; for (int k = 0; k < pn; k++) r[k] = -1; return r; }
+            for (int kk = 0; kk < pn; kk++)
+            {
+                int k = !anySeam ? kk : kk == 0 ? kRoot : kk <= kRoot ? kk - 1 : kk;   // 継ぎ目のある帯は、付け根の列を先に
+                for (int i = 0; i < m; i++) col[i] = P[i, k];
+                if (anySeam)
+                {
+                    bool all = rootU != null;
+                    for (int i = 0; i < m; i++)
+                    {
+                        seamK[i] = seam[i] && SameXZ(col[i], rawOut[i]);
+                        same[i] = rootU != null && SameXZ(col[i], rawRoot[i]);
+                        if (same[i]) col[i] = new Vector3(rootU[i].x, col[i].y + (rootU[i].y - rawRoot[i].y), rootU[i].z); else all = false;
+                    }
+                    if (all)
+                    {
+                        // 全部の行で付け根の列と同じ位置の列（断面の付け根の上下の点）: 付け根の列の結果そのまま。もう一度、鼻先の弧へ移して輪を切ると、
+                        // 付け根の列と違う所に寄る（鼻先の弧の上の点から測り直した奥行きは元と違い、端の切り口で閉じる輪は、寄せたあとの列では輪に見えない）
+                        for (int i = 0; i < m; i++) P[i, k] = col[i];
+                        if (rootHitA >= 0) (hitA ??= NoHits())[k] = rootHitA;
+                        if (rootHitB >= 0) (hitB ??= NoHits())[k] = rootHitB;
+                        continue;
+                    }
+                }
+                // 鼻先の行: 列を鼻先と同じ中心の弧の上へ（車道の縁から x の列は半径 r − x。断面の高さはそのまま足す）。中心より奥の列（deep）は下で決める
+                bool anyDeep = false;
+                if (rowNose != null)
+                    for (int i = 0; i < m; i++)
+                    {
+                        deep[i] = false;
+                        var q = rowNose[i];
+                        if (q == null) continue;
+                        if (same != null && same[i]) continue;   // 付け根の列の結果を写した点（もう弧の上にある）
+                        ins[i] = (col[i].x - edge[i].x) * lt[i].x + (col[i].z - edge[i].z) * lt[i].z;
+                        if (q.Deep(ins[i])) { deep[i] = anyDeep = true; continue; }
+                        Vector3 v = KaidoMeshBuilder.NoseColumn(q, ds[i], ins[i]);
+                        col[i] = new Vector3(v.x, v.y + (col[i].y - edge[i].y), v.z);
+                    }
+                Vector3[] keep = anyDeep ? (Vector3[])col.Clone() : null;
+                loops?.Clear();
+                KaidoMeshBuilder.Unfold(col, F, farA, farB, loops, null, seamK);
+                if (anyDeep)
+                {
+                    // 鼻先の中心より奥の列: その列の輪が鼻先の行を含んで閉じていれば輪の角（今まで通り）。閉じていなければ鼻先の中心に集める
+                    bool open = false;
+                    for (int i = 0; i < m && !open; i++)
+                    {
+                        if (!deep[i]) continue;
+                        bool inside = false;
+                        foreach (var (from, to) in loops) if (i >= from - 1e-4f && i <= to + 1e-4f) { inside = true; break; }
+                        open = !inside;
+                    }
+                    if (open)
+                    {
+                        for (int i = 0; i < m; i++)
+                        {
+                            col[i] = keep[i];
+                            if (!deep[i]) continue;
+                            Vector3 v = KaidoMeshBuilder.NoseColumn(rowNose[i], ds[i], ins[i]);
+                            col[i] = new Vector3(v.x, v.y + (keep[i].y - edge[i].y), v.z);
+                        }
+                        loops.Clear();
+                        KaidoMeshBuilder.Unfold(col, F, farA, farB, loops, null, seamK);
+                    }
+                }
+                for (int i = 0; i < m; i++) P[i, k] = col[i];
+                if (anySeam && k == kRoot) rootU = (Vector3[])col.Clone();
+                if (loops == null) continue;
+                foreach (var (from, to) in loops)
+                {
+                    if (float.IsNegativeInfinity(from)) (hitA ??= NoHits())[k] = Mathf.FloorToInt(to);
+                    if (float.IsPositiveInfinity(to)) (hitB ??= NoHits())[k] = Mathf.FloorToInt(from) + 1;
+                }
+                if (anySeam && k == kRoot) { rootHitA = hitA != null ? hitA[k] : -1; rootHitB = hitB != null ? hitB[k] : -1; }
+            }
+            if (hitA != null) AroundEnd(P, poly, hitA, false, nearA.Value, farA.Value, -F[0]);
+            if (hitB != null) AroundEnd(P, poly, hitB, true, nearB.Value, farB.Value, F[m - 1]);
+        }
+
+        /// <summary>
+        /// 端の切り口で切った列（hit[k] = 切った点のある行）の、切った点から端までの行の置き場所。
+        /// - 同じ断面に、切られずに端まで続く列（切った列より内側でいちばん外の列）があれば、その列の終点へ回り込む。切り口に沿って、相手の足の端の角を回る
+        ///   （切った点に留めると、続く列との間の面が、相手の足の車道の角に掛かる）。回り込んだ所の側面が、断面の端の面になる
+        /// - 無ければ切った点に留まる（端の行の断面が切り口の上に並び、蓋が端の面になる）
+        /// - 縁石付きの歩道面（endCutInset > 0）: 切り口のうち相手の足の車道に面した所（付け根の線の終点 near より道路の側）で切った列は、切り口の手前
+        ///   endCutInset で止める。続く列があれば near へ回し、無ければ止めた点に留める。空けた帯には、切り口に沿って縁石を置く（EndCurbs。止めた列を endCutSeen に足す）
+        /// near = 付け根の線の終点、far = 切り口の向こうの端、outward = 帯の端の先への向き。
+        /// </summary>
+        static void AroundEnd(Vector3[,] P, Vector2[] poly, int[] hit, bool endB, Vector3 near, Vector3 far, Vector3 outward)
+        {
+            int m = P.GetLength(0), pn = poly.Length, last = endB ? m - 1 : 0, step = endB ? 1 : -1;
+            Vector3 c = far - near; c.y = 0f;
+            if (c.sqrMagnitude < 1e-8f) return;
+            c.Normalize();                                   // 切り口に沿って、付け根の線の終点から道路の反対側へ
+            Vector3 g = new Vector3(-c.z, 0f, c.x); outward.y = 0f;
+            if (Vector3.Dot(g, outward) < 0f) g = -g;        // 切り口に直角で、帯の端の先へ
+            float G(Vector3 q) => (q.x - near.x) * g.x + (q.z - near.z) * g.z;
+            float inset = endCutInset;
+            for (int k = 0; k < pn; k++)
+            {
+                int h = hit[k];
+                if (h < 0) continue;
+                Vector3 at = P[h, k];
+                if (inset > 0f && (at.x - near.x) * c.x + (at.z - near.z) * c.z > 1e-3f)
+                {
+                    // 残した側の列をさかのぼって、切り口から inset 離れた線を横切る所で止める
+                    int i = h - step;
+                    while (i >= 0 && i < m && G(P[i, k]) < inset) i -= step;
+                    if (i < 0 || i >= m) continue;   // 列の全部が切り口のそば（帯が短い）: そのまま
+                    Vector3 a = P[i, k], b2 = P[i + step, k];
+                    float ga = G(a), gb = G(b2);
+                    Vector3 hp = Vector3.Lerp(a, b2, ga - gb > 1e-6f ? (ga - inset) / (ga - gb) : 0f);
+                    // 切られずに端まで続く内側の列があれば、near へ回り込む（相手の足の端の角を回る）。無ければ止めた点に留まる
+                    // （端の行の断面が、切り口の手前の線の上に並ぶ。蓋が端の面になり、切り口に沿う縁石の裏に付く）
+                    bool around = false;
+                    for (int q = 0; q < pn && !around; q++) around = hit[q] < 0 && poly[q].x <= poly[k].x + 1e-4f;
+                    for (int j = i + step; j >= 0 && j < m; j += step) P[j, k] = j == i + step || !around ? hp : new Vector3(near.x, hp.y, near.z);
+                    if (endCutSeen != null)
+                    {
+                        var e = endCutSeen[endB ? 1 : 0] ??= new EndCut();
+                        e.near = near; e.c = c; e.g = g;
+                        float sp = (hp.x - near.x) * c.x + (hp.z - near.z) * c.z, bs = hp.y - poly[k].y;
+                        if (sp < e.sLo) { e.sLo = sp; e.loAt = hp; e.loDir = b2 - a; e.loBase = bs; }
+                        if (sp > e.sHi) { e.sHi = sp; e.hiAt = hp; e.hiDir = b2 - a; e.hiBase = bs; }
+                        e.xLo = Mathf.Min(e.xLo, poly[k].x);
+                    }
+                    continue;
+                }
+                int kw = -1;
+                for (int q = 0; q < pn; q++) if (hit[q] < 0 && poly[q].x <= poly[k].x + 1e-4f && (kw < 0 || poly[q].x > poly[kw].x)) kw = q;
+                if (kw < 0) continue;
+                Vector3 T = P[last, kw];
+                for (int j = h + step; j >= 0 && j < m; j += step) P[j, k] = new Vector3(T.x, P[j, k].y, T.z);
+            }
+        }
+
+        /// <summary>歩道面の列を端の切り口の手前で止めた所（AroundEnd が足す）。</summary>
+        sealed class EndCut
+        {
+            public Vector3 near, c, g;   // 付け根の線の終点、切り口に沿う向き（near から道路の反対側へ）、切り口に直角で帯の端の先へ
+            public float sLo = float.MaxValue, sHi = float.MinValue;   // 止めた列の、切り口に沿った位置の範囲
+            public float xLo = float.MaxValue;                         // 止めた列のうち、いちばん内側の列の断面の x
+            public Vector3 loAt, loDir, hiAt, hiDir;                   // 両端の列を止めた点と、そこでの列の向き（切り口へ向かう）
+            public float loBase, hiBase;                               // 両端の列の所の、断面の y = 0 の高さ
+        }
+        /// <summary>いま作っている歩道の、止めた列の集め先。[0] 帯の始まりの端、[1] 終わりの端。null なら集めない（止めない）。SidewalkRanges が設定する。</summary>
+        /// <summary>作っている歩道の決まった幅の外縁（付け根の線から横へ。0 = 歩道の外）。端の切り口を帯の境界として扱うかを、縁石と歩道面で同じ列で決める。</summary>
+        static float endCutReach;
+        /// <summary>作っている沿道の線の区間の、道幅の半分（車道の縁の位置。区間の線を作っていない間は負）。鼻先（KaidoMeshBuilder.EdgeNoses）を引くのに使う。</summary>
+        static float noseHalf = -1f;
+        static EndCut[] endCutSeen;
+        /// <summary>端の切り口で相手の足の車道に面した列を止める、切り口からの手前の距離 (m)。0 なら止めない。SidewalkMorph が歩道面の押し出しの間だけ設定する。</summary>
+        static float endCutInset;
+
+        /// <summary>
+        /// 歩道面が、帯の端の切り口（折り返した先の足の行き止まりなど）で相手の足の車道に面する所に、切り口に沿って縁石を置く
+        /// （縁石付きの歩道は、どの車道に接する所でも縁石で接する。外縁が車道に届く所の OuterCurbs と同じ決まり）。
+        /// 歩道面はそこで縁石の分だけ手前で止めてある（AroundEnd）。縁石は、止めた列のいちばん内側からいちばん外側まで。
+        /// 歩道面のいちばん内側の列（道路に沿う縁石の裏）も止めていれば、その列に沿った面から始める（道路に沿う縁石の裏の面にぴったり付く）。
+        /// そうでなければ（歩道面の内側は相手の足の車道に面していない）、相手の足の道路に沿う縁石の裏の線から
+        /// （相手の足の車道の角を回り込む。道路に沿う縁石の端の面が、この縁石の横の面に突き当たる）。
+        /// 終わりは、いちばん外側の列に沿った面（歩道面の外側の壁とそろう）。
+        /// </summary>
+        static void EndCurbs(Builder b, int sub)
+        {
+            const float W = 0.18f;
+            foreach (var e in endCutSeen)
+            {
+                if (e == null || e.sHi == float.MinValue) continue;
+                // 止めた点から、列の向きに切り口まで進んだ点
+                Vector3 OnCut(Vector3 at, Vector3 dir)
+                {
+                    dir.y = 0f;
+                    float toward = dir.sqrMagnitude > 1e-10f ? -Vector3.Dot(dir.normalized, e.g) : 0f;   // 切り口へ近づく割合
+                    if (toward < 0.3f) return at - e.g * W;   // 列が切り口にほぼ沿っている: まっすぐ下ろす
+                    return at + dir.normalized * (W / toward);
+                }
+                bool inner = e.xLo <= W + 1e-3f;
+                Vector3 s0 = inner ? OnCut(e.loAt, e.loDir) : e.near - e.c * W, s1 = inner ? e.loAt : e.near - e.c * W + e.g * W;
+                Vector3 e0 = OnCut(e.hiAt, e.hiDir), e1 = e.hiAt;
+                float sBase = inner ? e.loBase : e.near.y, eBase = e.hiBase;
+                Vector3 along = e0 - s0; along.y = 0f;
+                float len = along.magnitude;
+                if (len < 0.05f || Vector3.Dot(along, e.c) <= 0f) continue;
+                Vector3 dirA = along / len;
+                var poly = CurbPolyAt(CurbTop);
+                int pn = poly.Length;
+                Vector2 cen = Centroid(poly);
+                // 断面の x = 0（車道の側）が切り口の上、x = W が歩道面を止めた線の上
+                Vector3 At(bool end, Vector2 q)
+                {
+                    Vector3 p = Vector3.Lerp(end ? e0 : s0, end ? e1 : s1, q.x / W);
+                    p.y = (end ? eBase : sBase) + q.y;
+                    return p;
+                }
+                void Prism(Builder pb, int psub)
+                {
+                    // 断面の辺ごとの外向き法線と、角の法線（道路に沿う縁石の押し出しと同じ: となりの辺との角度が CurbSmooth 未満なら平均して丸く見せる）
+                    var en = new Vector2[pn];
+                    for (int k = 0; k < pn; k++)
+                    {
+                        Vector2 ed = poly[(k + 1) % pn] - poly[k];
+                        Vector2 n2 = ed.sqrMagnitude > 1e-10f ? new Vector2(ed.y, -ed.x).normalized : Vector2.up;
+                        if (Vector2.Dot(n2, (poly[k] + poly[(k + 1) % pn]) * 0.5f - cen) < 0f) n2 = -n2;
+                        en[k] = n2;
+                    }
+                    Vector3 Face(Vector2 v) => (e.g * v.x + Vector3.up * v.y).normalized;
+                    Vector3 Corner(int edge, int other) => Face(Vector2.Angle(en[edge], en[other]) < CurbSmooth ? (en[edge] + en[other]).normalized : en[edge]);
+                    float perim = 0f;
+                    for (int k = 0; k < pn; k++)
+                    {
+                        int k2 = (k + 1) % pn;
+                        float elen = (poly[k2] - poly[k]).magnitude;
+                        if (elen < 1e-5f) continue;
+                        if (en[k].y < -0.9f) { perim += elen; continue; }   // 底は見えない
+                        Vector3 nrm = Face(en[k]), na = Corner(k, (k - 1 + pn) % pn), nb = Corner(k, k2);
+                        bool top = PlanarTop && nrm.y > 0.7f;
+                        Vector3 a0 = At(false, poly[k]), a1 = At(true, poly[k]), c1 = At(true, poly[k2]), c0 = At(false, poly[k2]);
+                        float va = perim / 4f, vc = (perim + elen) / 4f, u1 = len / 4f;
+                        int i0 = pb.Add(a0, na, top ? new Vector2(a0.x, a0.z) / 4f : new Vector2(0f, va));
+                        int i1 = pb.Add(a1, na, top ? new Vector2(a1.x, a1.z) / 4f : new Vector2(u1, va));
+                        int i2 = pb.Add(c1, nb, top ? new Vector2(c1.x, c1.z) / 4f : new Vector2(u1, vc));
+                        int i3 = pb.Add(c0, nb, top ? new Vector2(c0.x, c0.z) / 4f : new Vector2(0f, vc));
+                        pb.Quad(i0, i1, i2, i3, nrm, psub);
+                        perim += elen;
+                    }
+                    for (int end = 0; end < 2; end++)
+                    {
+                        Vector3 nrm = end == 0 ? -dirA : dirA;
+                        int f0 = pb.Add(At(end == 1, poly[0]), nrm, Vector2.zero), prev = pb.Add(At(end == 1, poly[1]), nrm, Vector2.zero);
+                        for (int k = 2; k < pn; k++)
+                        {
+                            int cur = pb.Add(At(end == 1, poly[k]), nrm, Vector2.zero);
+                            pb.Tri(f0, prev, cur, nrm, psub);
+                            prev = cur;
+                        }
+                    }
+                }
+                Prism(b, sub);
+                if (ColliderOut != null) Prism(ColliderOut, 0);
+                KaidoDiag.Hit("walk.endCurb", s0);
+            }
+        }
+
+        /// <summary>
+        /// 側面の四角形（行 i-1 と i の間、断面の辺 k → k2）の面の向き。ふつうは断面の辺の法線 n2 を、その行の横向きで立てた nrm。
+        /// 列が横へ回り込んだ所（端の切り口に沿って相手の足の角を回る所・外縁が行の間で大きく動く所）は、面が nrm とほぼ直角になって、
+        /// nrm では巻き方向が当てにならない。列の進む向きから横向きを出して立て直す（列の進む向きの右 × sgn が外向き。列は帯の境界を一定の側に見て進む）。
+        /// 立て直した向きが nrm から 60° 以上離れていれば true（real を使う）。
+        /// </summary>
+        static bool Turned(Vector3 pa, Vector3 a, Vector3 c, Vector3 pc, Vector2 n2, int sgn, Vector3 nrm, out Vector3 real)
+        {
+            real = nrm;
+            if (Mathf.Abs(n2.x) < 0.3f) return false;   // 上・下を向いた面は、回り込んでも向きが変わらない
+            Vector3 r = a + c - pa - pc; r.y = 0f;
+            if (r.sqrMagnitude < 1e-8f) return false;
+            Vector3 lateral = Vector3.Cross(Vector3.up, r.normalized) * sgn;
+            real = (lateral * n2.x + Vector3.up * n2.y).normalized;
+            return Vector3.Dot(real, nrm) < 0.5f;
+        }
+
+        /// <summary>
+        /// 端の行 i の断面が裏返っているか（外縁の点が、付け根の点より道路の側にある）。端の切り口で輪を切った端（Unfold の far）は、切り口の向こうから来た帯が
+        /// そこで終わるので、断面が切り口の上に裏返って並ぶ。蓋は帯の外を向く = 端の進行方向と逆。outward = その行の外向き。
+        /// </summary>
+        static bool CapFlipped(Vector3[,] P, int i, Vector2[] poly, Vector3 outward)
+        {
+            int kLo = 0, kHi = 0;
+            for (int k = 1; k < poly.Length; k++) { if (poly[k].x < poly[kLo].x) kLo = k; if (poly[k].x > poly[kHi].x) kHi = k; }
+            Vector3 span = P[i, kHi] - P[i, kLo];
+            return span.x * outward.x + span.z * outward.z < -1e-4f;
+        }
+
+        /// <summary>
+        /// 点 B が、縁 e の車道の側（縁石 2 本分より深く）にあるか。q = e の上の点。向かいの歩道は、相手の縁の外側（歩道の側）から向かい合うときだけ相手にする。
+        /// 車道の側から見えている縁は、間に相手の車道がある（相手の道の向こう側の歩道・折り返した自分の足の向こう側の歩道）。
+        /// </summary>
+        static bool RoadSide(Edge e, Vector3 q, Vector3 B)
+        {
+            Vector3 f = (e.b - e.a) * Mathf.Sign(e.d1 - e.d0); f.y = 0f;
+            if (f.sqrMagnitude < 1e-10f) return false;
+            f.Normalize();
+            // 外向き = 右（Cross(up, f) = (f.z, 0, -f.x)）× side
+            return ((B.x - q.x) * f.z - (B.z - q.z) * f.x) * e.side < -0.36f;
         }
 
         /// <summary>継ぎ目の先へ延ばした行（JoinedDs）を除いた [from, to] の行の範囲。延ばしていなければ false。</summary>

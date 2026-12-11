@@ -64,14 +64,14 @@ namespace KaidoTool.Editor
             finally { foreach (var go in temps) Object.DestroyImmediate(go); }
         }
 
-        /// <summary>w の真下の路面（上向きの面）のうち、高さが w.y にいちばん近い物（w.y から range 以内）。無ければ NaN。</summary>
+        /// <summary>w の真下の路面（上向きの面。側面だけ除く: 崖を登るような急な坂の路面も路面）のうち、高さが w.y にいちばん近い物（w.y から range 以内）。無ければ NaN。</summary>
         static float RoadAt(Vector3 w, float range)
         {
             foreach (var o in Jitter)
             {
                 float best = float.NaN;
                 foreach (var h in DownAll(new Vector3(w.x + o.x, w.y + range, w.z + o.z), 2f * range, 1 << Layer))
-                    if (h.normal.y > 0.5f && (float.IsNaN(best) || Mathf.Abs(h.point.y - w.y) < Mathf.Abs(best - w.y))) best = h.point.y;
+                    if (h.normal.y > 0.2f && (float.IsNaN(best) || Mathf.Abs(h.point.y - w.y) < Mathf.Abs(best - w.y))) best = h.point.y;
                 if (!float.IsNaN(best)) return best;
             }
             return float.NaN;
@@ -245,7 +245,64 @@ namespace KaidoTool.Editor
                 if (bd > 0f) Add(Kind.MarkBuried, bp, $"sub{sub} {bd:F3}");
                 if (floating) Add(Kind.MarkFloat, fp, float.IsNaN(fd) ? $"sub{sub} no surface" : $"sub{sub} {fd:F3}");
             }
+            // 表示どうしの重なり（MarkOverlap）: 同じ高さ（MarkLayerTol 以内。線に重ねて塗る物は StackLift 上げてあるので数えない）の上向きの面が 2 枚以上かぶる所を、OverlapCell の格子点で数える。
+            // 線どうしのつなぎ目（停止線と外側線など）の小さな重なりは数えず、まとまって OverlapArea 以上かぶる所だけ（矢印と ◇、速度の数字と文字）
+            {
+                var cov = new Dictionary<long, List<float>>();
+                for (int i = 0; i < tris.Count; i += 3)
+                {
+                    Vector3 a = v[tris[i]], b = v[tris[i + 1]], c = v[tris[i + 2]];
+                    Vector3 nn = Vector3.Cross(b - a, c - a);
+                    if (nn.sqrMagnitude < 1e-12f || nn.normalized.y < 0.9f) continue;
+                    float den = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+                    int x0 = Mathf.CeilToInt(Mathf.Min(a.x, b.x, c.x) / OverlapCell), x1 = Mathf.FloorToInt(Mathf.Max(a.x, b.x, c.x) / OverlapCell);
+                    int z0 = Mathf.CeilToInt(Mathf.Min(a.z, b.z, c.z) / OverlapCell), z1 = Mathf.FloorToInt(Mathf.Max(a.z, b.z, c.z) / OverlapCell);
+                    if ((long)(x1 - x0 + 1) * (z1 - z0 + 1) > 20000) continue;
+                    for (int gx = x0; gx <= x1; gx++)
+                        for (int gz = z0; gz <= z1; gz++)
+                        {
+                            float px = gx * OverlapCell, pz = gz * OverlapCell;
+                            float u = ((px - a.x) * (c.z - a.z) - (pz - a.z) * (c.x - a.x)) / den, w = ((b.x - a.x) * (pz - a.z) - (b.z - a.z) * (px - a.x)) / den;
+                            if (u <= 1e-4f || w <= 1e-4f || u + w >= 1f - 1e-4f) continue;   // 辺の上（となりの三角形との境）は数えない
+                            if (!cov.TryGetValue(GK(gx, gz), out var l)) cov[GK(gx, gz)] = l = new List<float>();
+                            l.Add(a.y + u * (b.y - a.y) + w * (c.y - a.y));
+                        }
+                }
+                var over = new List<Vector3>();
+                foreach (var kv in cov)
+                {
+                    var l = kv.Value; if (l.Count < 2) continue;
+                    bool ov = false;
+                    for (int p = 0; p < l.Count && !ov; p++) for (int q = p + 1; q < l.Count; q++) if (Mathf.Abs(l[p] - l[q]) < MarkLayerTol) { ov = true; break; }
+                    if (ov) over.Add(new Vector3((int)(kv.Key >> 32) * OverlapCell, l[0], (int)(uint)(kv.Key & 0xffffffffL) * OverlapCell));
+                }
+                // 2m 以内の格子点をまとめて、面積が OverlapArea 以上で、幅（まとまりの短い向きの広がり）が OverlapWidth 以上のまとまりごとに 1 件。
+                // 細長い重なり（導流帯の先で 2 本の線が寄り合う所など。同じ色の線が 1 本に見えるだけ）は数えない
+                var clusters = new List<(Vector3 p, List<Vector3> cells)>();
+                foreach (var h in over)
+                {
+                    int k = clusters.FindIndex(cl => new Vector2(cl.p.x - h.x, cl.p.z - h.z).sqrMagnitude < 4f);
+                    if (k < 0) clusters.Add((h, new List<Vector3> { h })); else clusters[k].cells.Add(h);
+                }
+                foreach (var cl in clusters)
+                {
+                    float area = cl.cells.Count * OverlapCell * OverlapCell;
+                    if (area < OverlapArea) continue;
+                    // 短い向きの広がり: 格子点の位置の共分散のいちばん小さい固有値から（一様な帯なら幅 = √12 σ）。1 目の帯でも幅 1 目になるよう目の幅を足す
+                    float mx = 0f, mz = 0f; foreach (var c in cl.cells) { mx += c.x; mz += c.z; }
+                    mx /= cl.cells.Count; mz /= cl.cells.Count;
+                    float sxx = 0f, szz = 0f, sxz = 0f; foreach (var c in cl.cells) { float dx = c.x - mx, dz = c.z - mz; sxx += dx * dx; szz += dz * dz; sxz += dx * dz; }
+                    sxx /= cl.cells.Count; szz /= cl.cells.Count; sxz /= cl.cells.Count;
+                    float tr = sxx + szz, det = sxx * szz - sxz * sxz, lmin = Mathf.Max(0f, tr * 0.5f - Mathf.Sqrt(Mathf.Max(0f, tr * tr * 0.25f - det)));
+                    float width = Mathf.Sqrt(12f * lmin) + OverlapCell;
+                    if (width < OverlapWidth) continue;
+                    Add(Kind.MarkOverlap, cl.p, $"{area:F2}m2 w{width:F2}");
+                }
+            }
         }
+
+        /// <summary>MarkOverlap: 格子の目 (m)、同じ高さとみなす差 (m)、数える重なりの面積 (m²)。</summary>
+        const float OverlapCell = 0.25f, MarkLayerTol = 0.001f, OverlapArea = 0.5f, OverlapWidth = 0.5f;
 
         /// <summary>StandAway: 根元 b から水平に 道の半幅＋StandReach 以内に、高さ ±StandDy の中心線（均した後か前）があるか。無ければ理由、あれば null。</summary>
         static string StandAway(AuditCtx ctx, Vector3 b)

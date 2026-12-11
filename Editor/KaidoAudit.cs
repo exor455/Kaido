@@ -17,7 +17,7 @@ namespace KaidoTool.Editor
             StandInWalk, BaseFloat, PartOverlap, WalkGap, CurbGap, PierOnRoad, PierLow,
             BaseBuried, StandOnRoad, Intrude, RoadGap, ZFight, StripFlip, SideCollapse, MeshNaN, MeshDegenerate, MeshSliver, UVStretch, IndexOverflow,
             ColliderMissing, ColliderOff, ColliderGhost, FaceWrong, TextWrong, RailOffDeck, NotRepeatable, WalkSpike, SignLevel,
-            RoadOffLine, StandAway, NodeLoose, NodeDup, EndLoose, KnotClose, Leak, SaveLoad, TerrainRange }
+            RoadOffLine, StandAway, NodeLoose, NodeDup, EndLoose, KnotClose, Leak, SaveLoad, TerrainRange, MarkOverlap }
 
         public class Finding
         {
@@ -81,6 +81,7 @@ namespace KaidoTool.Editor
                     case Kind.Leak: what = ja ? "作り直すたびに増える物がある" : "Objects grow with each regeneration"; break;
                     case Kind.SaveLoad: what = ja ? "保存して読み込むと形が変わる" : "Save and load changes the shape"; break;
                     case Kind.TerrainRange: what = ja ? "路面がテレインの高さの範囲の外（テレインを合わせられない）" : "Road outside the terrain height range (terrain cannot be fitted)"; break;
+                    case Kind.MarkOverlap: what = ja ? "路面の表示が重なっている（矢印と ◇、数字と文字など）" : "Road markings overlap (arrows and diamonds, numbers and text)"; break;
                     default: what = ja ? "交差点の無い交わり（重なり）" : "Roads cross without an intersection"; break;
                 }
                 return $"{where}  {what}" + (count > 1 ? $" ×{count}" : "");
@@ -606,6 +607,7 @@ namespace KaidoTool.Editor
         static void TerrainChecks(KaidoNetwork net, System.Action<Kind, Vector3, string> Add)
         {
             if (Terrain.activeTerrains.Length == 0) return;
+            var zones = KaidoTerrainTool.NoFitZones(net);   // 「テレインを合わせない」範囲はテレインを路面に合わせないので数えない
             foreach (var mf in Filters(net, KaidoNetwork.MeshChildName))
             {
                 var W = mf.transform.localToWorldMatrix; var v = mf.sharedMesh.vertices; var t = mf.sharedMesh.triangles;
@@ -615,6 +617,7 @@ namespace KaidoTool.Editor
                     Vector3 a = v[t[i]], b = v[t[i + 1]], c = v[t[i + 2]];
                     var nn = Vector3.Cross(b - a, c - a);
                     if (nn.sqrMagnitude < 1e-10f || nn.normalized.y < 0.5f) continue;   // 上を向いた面だけ（縁の側面・床版の下は地面に入ってよい）
+                    if (zones.Count > 0 && KaidoTerrainTool.InNoFit(zones, (a + b + c) / 3f)) continue;
                     float worst = 0f; Vector3 wp = default; bool below = false;
                     foreach (var w in FacePoints(a, b, c))
                     {

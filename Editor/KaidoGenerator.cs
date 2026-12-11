@@ -118,10 +118,12 @@ namespace KaidoTool.Editor
             float total = 0f;
             var sp = net.splineContainer.Splines[i]; if (sp.Count < 2) return 0f;
             float len = sp.GetLength();
+            var zones = KaidoTerrainTool.NoFitZones(net);
             for (float d = 1f; d < len; d += 2f)
             {
                 if (KaidoGradeSep.OnBridge(net, i, d, len, 0f)) continue;
                 var w = net.transform.TransformPoint((Vector3)sp.EvaluatePosition(sp.ConvertIndexUnit(d, PathIndexUnit.Distance, PathIndexUnit.Normalized)));
+                if (zones.Count > 0 && KaidoTerrainTool.InNoFit(zones, w)) continue;   // 「テレインを合わせない」範囲は数えない（検査と同じ）
                 float ty = KaidoTerrainTool.TerrainY(w);
                 if (!float.IsNaN(ty) && ty > w.y + 0.3f) total += 2f;
             }
@@ -525,7 +527,7 @@ namespace KaidoTool.Editor
             Put(sb, net.SegmentWidth(i)); Put(sb, net.SegmentEndWidth(i)); Put(sb, net.SegmentMaterial(i));
             if (seg == null || seg.markings == null) sb.Append(JsonUtility.ToJson(net.SegmentMarkings(i)));   // 区間の区画線は区間の JSON に入っている
             sb.Append('|');
-            foreach (var p in net.roadPaints) if (p != null && p.spline == i) sb.Append(JsonUtility.ToJson(p));
+            foreach (var p in net.roadPaints) if (p != null && p.spline == i && p.target != KaidoNetwork.PaintTarget.NoTerrain) sb.Append(JsonUtility.ToJson(p));   // 「テレインを合わせない」は形によらない
             sb.Append('|');
             foreach (var l in net.sideLines) if (l != null && l.spline == i) sb.Append(JsonUtility.ToJson(l));
             return sb.ToString();
@@ -757,30 +759,18 @@ namespace KaidoTool.Editor
                     KaidoMarkings.Paints = paints.Count > 0 ? paints : null;
                     KaidoMarkings.PaintLength = spline.GetLength();
                     KaidoMarkings.PaintSpline = i;
+                    // 近すぎる道と縁を切り合った区間: 標示はこの区間の取り分（中間の線）の中にだけ
+                    {
+                        int si = i; float slen = spline.GetLength();
+                        KaidoMarkings.Share = KaidoClearance.Share(net, si, slen, 0f, out _, out _)
+                            ? (System.Func<float, Vector2>)(d => { KaidoClearance.Share(net, si, slen, d, out float lo, out float hi); return new Vector2(lo, hi); })
+                            : null;
+                    }
                     KaidoMarkings.AddStrip(u.marks, mstrip, net.SegmentMarkings(i), net.intersection, w, info.start, info.end, ow, net.SegmentEndWidth(i));
                     KaidoMarkings.Paints = null;
                     // 路面の速度数字: 交差点を出た所と、長い区間では一定間隔で繰り返す
                     KaidoMarkings.BeginLayout(net.SegmentMarkings(i), ow, w, net.SegmentEndWidth(i));   // 数字も車線の並びに合わせる
-                    if (info.startSpeedText || info.endSpeedText)
-                    {
-                        var x = net.intersection;
-                        int kmh = KaidoSpeed.Resolve(net, i);
-                        int sub = MarkSub(KaidoDecals.SpeedTextMaterial(kmh));
-                        var mk = net.SegmentMarkings(i);
-                        float d0 = mstrip[0].distance, d1 = mstrip[mstrip.Count - 1].distance;
-                        float textLen = x.speedTextLength, interval = x.speedTextInterval;
-                        // 横断歩道があればその先から（数字が縞に重ならない）
-                        float cwS = info.start.crosswalk ? x.crosswalkInset + x.crosswalkLength : 0f, cwE = info.end.crosswalk ? x.crosswalkInset + x.crosswalkLength : 0f;
-                        d0 += cwS; d1 -= cwE;
-                        // 向かう先の交差点の手前の標示（停止線・止まれ・◇・横断者注意）の範囲には数字を置かない
-                        float resS = EndReserve(info.start, x), resE = EndReserve(info.end, x);
-                        if (info.startSpeedText && ow >= 0)
-                            for (float d = d0 + x.speedSignOffset + 3f; d + textLen < d1 - resE; d += interval)
-                            { KaidoMarkings.TextFrom(u.marks, mstrip, d, +1, w * 0.5f, mk.heightOffset, mk, textLen, x.speedTextWidth, sub, ow); if (interval <= 0f) break; }
-                        if (info.endSpeedText && ow <= 0)
-                            for (float d = d1 - x.speedSignOffset - 3f; d - textLen > d0 + resS; d -= interval)
-                            { KaidoMarkings.TextFrom(u.marks, mstrip, d, -1, w * 0.5f, mk.heightOffset, mk, textLen, x.speedTextWidth, sub, ow); if (interval <= 0f) break; }
-                    }
+                    // 「速度落とせ」はカーブの手前の決まった所なので、速度の数字より先に置く（数字のほうがよける）
                     // 「速度落とせ」: 急カーブ（警戒標識を立てるカーブ）の手前、両方向。文字の先がカーブの入口の 15m 手前
                     if (net.slowDownText)
                     {
@@ -795,12 +785,43 @@ namespace KaidoTool.Editor
                         foreach (var f in feats)
                         {
                             if (!f.curve) continue;
-                            // 文字はほかのカーブに掛けない（KaidoSpeed.Before: 前のカーブの出口まで寄せる。寄せる余地が無ければ書かない）
-                            if (ow >= 0 && KaidoSpeed.Before(feats, f, true, 15f, L, out float lo, out float hi) && lo > d0 && hi < d1) KaidoMarkings.TextFrom(u.marks, mstrip, lo, +1, w * 0.5f, mk.heightOffset, mk, L, x.warningTextWidth, sub, ow);
-                            if (ow <= 0 && KaidoSpeed.Before(feats, f, false, 15f, L, out lo, out hi) && hi < d1 && lo > d0) KaidoMarkings.TextFrom(u.marks, mstrip, hi, -1, w * 0.5f, mk.heightOffset, mk, L, x.warningTextWidth, sub, ow);
+                            // 文字はほかのカーブに掛けない（KaidoSpeed.Before: 前のカーブの出口まで寄せる。寄せる余地が無ければ書かない）。
+                            // 続くカーブの手前の文字どうしが重なるなら、後の文字は書かない（手前の 1 つで足りる）
+                            if (ow >= 0 && KaidoSpeed.Before(feats, f, true, 15f, L, out float lo, out float hi) && lo > d0 && hi < d1 && !KaidoMarkings.Taken(lo, lo + L, +1)) KaidoMarkings.TextFrom(u.marks, mstrip, lo, +1, w * 0.5f, mk.heightOffset, mk, L, x.warningTextWidth, sub, ow);
+                            if (ow <= 0 && KaidoSpeed.Before(feats, f, false, 15f, L, out lo, out hi) && hi < d1 && lo > d0 && !KaidoMarkings.Taken(hi - L, hi, -1)) KaidoMarkings.TextFrom(u.marks, mstrip, hi, -1, w * 0.5f, mk.heightOffset, mk, L, x.warningTextWidth, sub, ow);
                         }
                     }
+                    if (info.startSpeedText || info.endSpeedText)
+                    {
+                        var x = net.intersection;
+                        int kmh = KaidoSpeed.Resolve(net, i);
+                        int sub = MarkSub(KaidoDecals.SpeedTextMaterial(kmh));
+                        var mk = net.SegmentMarkings(i);
+                        float d0 = mstrip[0].distance, d1 = mstrip[mstrip.Count - 1].distance;
+                        float textLen = x.speedTextLength, interval = x.speedTextInterval;
+                        // 横断歩道があればその先から（数字が縞に重ならない）
+                        float cwS = info.start.crosswalk ? x.crosswalkInset + x.crosswalkLength : 0f, cwE = info.end.crosswalk ? x.crosswalkInset + x.crosswalkLength : 0f;
+                        d0 += cwS; d1 -= cwE;
+                        // 向かう先の交差点の手前の標示（停止線・止まれ・◇・横断者注意）の範囲には数字を置かない
+                        float resS = EndReserve(info.start, x), resE = EndReserve(info.end, x);
+                        // 置いてある記号（矢印・◇・止まれ）と重なる所は、いちばん近い空いた所へ（無ければ置かない）
+                        if (info.startSpeedText && ow >= 0)
+                            for (float d = d0 + x.speedSignOffset + 3f; d + textLen < d1 - resE; d += interval)
+                            {
+                                float tip = KaidoMarkings.FreeTip(d + textLen, textLen, +1, d1 - resE, d0);
+                                if (!float.IsNaN(tip)) { KaidoMarkings.TextFrom(u.marks, mstrip, tip - textLen, +1, w * 0.5f, mk.heightOffset, mk, textLen, x.speedTextWidth, sub, ow); }
+                                if (interval <= 0f) break;
+                            }
+                        if (info.endSpeedText && ow <= 0)
+                            for (float d = d1 - x.speedSignOffset - 3f; d - textLen > d0 + resS; d -= interval)
+                            {
+                                float tip = KaidoMarkings.FreeTip(d - textLen, textLen, -1, d0 + resS, d1);
+                                if (!float.IsNaN(tip)) { KaidoMarkings.TextFrom(u.marks, mstrip, tip + textLen, -1, w * 0.5f, mk.heightOffset, mk, textLen, x.speedTextWidth, sub, ow); }
+                                if (interval <= 0f) break;
+                            }
+                    }
                     KaidoMarkings.EndLayout();
+                    KaidoMarkings.Share = null;
                     if (KaidoBusBays.Has(mstrip)) KaidoBusBays.Marks(u.marks, mstrip, w * 0.5f, net.SegmentMarkings(i).heightOffset, MarkSub(KaidoDecals.BusTextMaterial()), KaidoMarkings.OneWayDir(net.SegmentOneWay(i)));   // バスベイの「バス」
                     KaidoMeshBuilder.Drape(u.marks, u.road, 2, net.SegmentMarkings(i).heightOffset);   // 区画線（白・黄の線）は路面と同じ三角形の上に
                 }
@@ -820,6 +841,8 @@ namespace KaidoTool.Editor
                 stripBySpline[i] = u.strip;
                 if (u.mstrip != null) { strips.Add(u.mstrip); stripWidths.Add(u.width); stripSplines.Add(i); }   // 付属物・沿道も交差点の手前で止める
             }
+            // 交差点の面の外形のうち車道の縁に沿う辺を、帯の実際の縁の折れ線に載せ直す（交差点は帯より先に求めてある。作り直す範囲によらず全部）
+            foreach (var snapGeo in geoms) KaidoNodes.SnapEdgeRuns(net, snapGeo, stripBySpline);
 
             // ---- 交差点の部品 ----
             foreach (int k in redoNode)
@@ -930,7 +953,7 @@ namespace KaidoTool.Editor
             {
                 float la = KaidoTurnLanes.MapEnd(net, A, n, LatA(lamA), edge), lb = KaidoTurnLanes.MapEnd(net, B, n, LatB(lamB), edge);
                 Vector3 pa = A.endPos + StripRightA * la, pb = B.endPos + StripRightB * lb;
-                return Connector(net, g, pa, inA, pb, outB, face);
+                return Connector(net, g, pa, inA, pb, outB, face, true);   // 道なりの対の間の線は、面の縁（KaidoNodes の道なりの角の曲線）と同じ曲線
             }
             // 脇道のある側
             bool sideR = false, sideL = false, dashR = false, dashL = false;
@@ -1069,10 +1092,10 @@ namespace KaidoTool.Editor
         }
 
         /// <summary>pa から inA の向きで出て、pb へ outB の向きで入る曲線を、交差点の面の高さに乗せた帯（線を引くための中心線）にする。</summary>
-        static List<Sample> Connector(KaidoNetwork net, KaidoNodes.Geometry g, Vector3 pa, Vector3 inA, Vector3 pb, Vector3 outB, Builder face = null)
+        static List<Sample> Connector(KaidoNetwork net, KaidoNodes.Geometry g, Vector3 pa, Vector3 inA, Vector3 pb, Vector3 outB, Builder face = null, bool seam = false)
         {
             float dist = new Vector2(pb.x - pa.x, pb.z - pa.z).magnitude;
-            float k = dist * 0.45f;
+            float k = dist * KaidoNodes.CurveHandle(seam);   // 面の縁と同じ曲線（枝 2 本の道なりの継ぎ目 seam は円弧に近い形）
             Vector3 a = pa, b = pa + inA.normalized * k, c = pb - outB.normalized * k, d = pb;
             int steps = Mathf.Max(4, Mathf.CeilToInt(dist / 0.5f));
             var res = new List<Sample>(steps + 1);

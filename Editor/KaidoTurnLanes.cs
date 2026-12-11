@@ -131,7 +131,10 @@ namespace KaidoTool.Editor
             foreach (float back in new[] { 5f, 25f })
             {
                 if (back + 5f > len) break;
-                float tip = stopEdge - toward * back;
+                // 置いてある記号（止まれ・◇・先の矢印）と重ならない、決めた位置にいちばん近い所（右左折車線の中だけ）
+                float tip = KaidoMarkings.FreeTip(stopEdge - toward * back, 5f, toward, stopEdge, from);
+                if (float.IsNaN(tip)) continue;
+                KaidoMarkings.Claim(tip, tip - toward * 5f, toward);
                 if (a.turnR) Arrow(b, strip, tip, toward, -side * (L * 0.5f), +1, lift);                 // 右折車線の中ほど
                 if (a.turnL) Arrow(b, strip, tip, toward, side * (half + e - lw * 0.5f), -1, lift);      // 左折車線の中ほど
                 // 元の車線には直進の矢印（入ってくる側の車線の中ほどを、広がった並びへ写した位置）
@@ -177,6 +180,7 @@ namespace KaidoTool.Editor
         {
             if (!straight && !right && !left) return;
             float tail = tip - toward * ArrowLen;
+            if (!KaidoMarkings.InShare(Mathf.Min(tip, tail), Mathf.Max(tip, tail), lat - ArrowReach * squeeze, lat + ArrowReach * squeeze)) return;   // 取り分の外へ出る車線には描かない
             Vector3 up = Vector3.up;
             Vector3 P(float s, float x)
             {

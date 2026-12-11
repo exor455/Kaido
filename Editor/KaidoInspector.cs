@@ -1397,7 +1397,7 @@ namespace KaidoTool.Editor
                 else if (paint && KaidoStroke.PaintErase) KaidoStroke.PaintErase = false;
             }
             bool ja = L10n.Japanese;
-            var targets = ja ? new[] { "中央線", "車線の境", "外側線", "中央のポール", "橋" } : new[] { "Center line", "Lane line", "Edge line", "Center poles", "Bridge" };
+            var targets = ja ? new[] { "中央線", "車線の境", "外側線", "中央のポール", "橋", "テレインを合わせない" } : new[] { "Center line", "Lane line", "Edge line", "Center poles", "Bridge", "No terrain fit" };
             var target = (KaidoNetwork.PaintTarget)EditorGUILayout.Popup(L10n.C("paint.what", "Type"), (int)KaidoStroke.PaintTarget, targets);
             if (target != KaidoStroke.PaintTarget) { KaidoStroke.PaintTarget = target; KaidoStroke.PaintKind = target == KaidoNetwork.PaintTarget.CenterLine ? 3 : 0; }   // 中央線は「黄の実線」から（「なし」だと塗ると線が消える）
             if (KaidoStroke.PaintErase) return;
@@ -1423,6 +1423,7 @@ namespace KaidoTool.Editor
                     break;
                 }
                 case KaidoNetwork.PaintTarget.Bridge:
+                case KaidoNetwork.PaintTarget.NoTerrain:
                     break;
                 default:
                     KaidoStroke.PaintSpacing = EditorGUILayout.FloatField(L10n.C("paint.spacing", "Spacing (m)"), KaidoStroke.PaintSpacing);

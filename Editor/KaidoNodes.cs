@@ -27,6 +27,7 @@ namespace KaidoTool.Editor
             public float sep;                  // 対の中心線どうしの間隔
             public float lat;                  // 端点の、中心からの横のずれ（right 向きが正）。縁の線はここから引く
             public float grade;                // 切り口での縦断の勾配（交差点から外へ 1m 進むと上がる高さ）
+            public bool lapNext;               // 次の枝と、重なったまま切り口まで来る（間に島が無い。角の曲線も角の歩道も作らない）
         }
 
         /// <summary>交差点の路面の一枚（扇形モードなら全体、道なりモードなら本線の片側ごとの継ぎ足し）。</summary>
@@ -40,6 +41,62 @@ namespace KaidoTool.Editor
             public bool hasEdge;                            // 脇道の口のパッチ: 本線の縁（面）との境の線 edgeA–edgeB がある。境目をなじませるときはこの線からの距離で混ぜる
             public Vector3 edgeA, edgeB;
             public Vector3 center;
+            public List<EdgeRun> runs;                      // 車道の縁に沿う辺（SnapEdgeRuns が帯の実際の縁に載せ直す）
+        }
+
+        /// <summary>
+        /// 面の外形のうち、区間 spline の縁（side: -1 左 / +1 右。区間の向き）に沿う辺。polygon[i0]（距離 d0）から polygon[i1]（距離 d1）まで。
+        /// i1 が polygon の数なら、終わりの点は polygon[0]（外形がひと回りして戻る所）。距離は区間の始点から。
+        /// sync / syncAt: 載せ直した始まり（syncStart）か終わりの点を写す先（角の曲線の端。角の歩道が同じ点から始まるように）。
+        /// </summary>
+        public class EdgeRun { public int spline, side, i0, i1; public float d0, d1; public List<Vector3> sync; public int syncAt; public bool syncStart; }
+
+        /// <summary>
+        /// 車道の縁に沿う辺を、車道の帯の実際の縁の折れ線に載せ直す: 間の点は帯の分割点の縁の点、両端は折れ線の上の点。
+        /// 交差点は帯より先に求めるので、外形は縁の式（中心線 ± 半幅）の点で仮に置いてある。帯の縁は分割点で折れる折れ線で、幅の変化・近すぎる道で寄せた分も入る。
+        /// 別の所で折ると、曲がった縁では車道との間に細い隙間・重なりができる。帯の無い区間・帯の範囲の外の端はそのまま。
+        /// 生成のたびに、どの部品を作り直すかによらず全部の交差点に掛ける（部分的な作り直しでも同じ形）。
+        /// </summary>
+        public static void SnapEdgeRuns(KaidoNetwork net, Geometry g, List<KaidoMeshBuilder.Sample>[] strips)
+        {
+            foreach (var p in g.patches)
+            {
+                if (p.runs == null) continue;
+                for (int r = p.runs.Count - 1; r >= 0; r--)   // 後ろの辺から（前の辺の番号がずれない）
+                {
+                    var run = p.runs[r];
+                    var strip = run.spline >= 0 && run.spline < strips.Length ? strips[run.spline] : null;
+                    bool wrap = run.i1 == p.polygon.Count;
+                    if (strip == null || strip.Count < 2 || run.i0 < 0 || run.i1 <= run.i0 || run.i1 > p.polygon.Count) continue;
+                    KaidoMeshBuilder.EdgePoints(strip, net.SegmentWidth(run.spline) * 0.5f, out var L, out var R);
+                    var E = run.side < 0 ? L : R;
+                    if (E.Length != strip.Count) continue;
+                    float s0 = strip[0].distance, s1 = strip[strip.Count - 1].distance;
+                    Vector3 At(float dd, Vector3 keep)
+                    {
+                        if (dd < s0 - 1e-3f || dd > s1 + 1e-3f) return keep;   // 帯の範囲の外（切り口より交差点の側）はそのまま
+                        for (int k = 0; k + 1 < strip.Count; k++)
+                            if (dd <= strip[k + 1].distance) { float w = strip[k + 1].distance - strip[k].distance; return Vector3.Lerp(E[k], E[k + 1], w > 1e-5f ? Mathf.Clamp01((dd - strip[k].distance) / w) : 0f); }
+                        return E[strip.Count - 1];
+                    }
+                    var pts = new List<Vector3> { At(run.d0, p.polygon[run.i0]) };
+                    float lo = Mathf.Min(run.d0, run.d1), hi = Mathf.Max(run.d0, run.d1);
+                    if (run.d0 <= run.d1) { for (int k = 0; k < strip.Count; k++) if (strip[k].distance > lo + 1e-3f && strip[k].distance < hi - 1e-3f) pts.Add(E[k]); }
+                    else for (int k = strip.Count - 1; k >= 0; k--) if (strip[k].distance > lo + 1e-3f && strip[k].distance < hi - 1e-3f) pts.Add(E[k]);
+                    pts.Add(At(run.d1, p.polygon[wrap ? 0 : run.i1]));
+                    // 重なった点（縁の折り返しを切り落とした所・端のすぐそばの分割点）は 1 つに。両端は残す
+                    for (int k = pts.Count - 2; k > 0; k--) if ((XZ(pts[k]) - XZ(pts[k + 1])).sqrMagnitude < 1e-6f || (XZ(pts[k]) - XZ(pts[k - 1])).sqrMagnitude < 1e-6f) pts.RemoveAt(k);
+                    if (run.sync != null && run.syncAt >= 0 && run.syncAt < run.sync.Count) run.sync[run.syncAt] = run.syncStart ? pts[0] : pts[pts.Count - 1];
+                    int end = wrap ? p.polygon.Count - 1 : run.i1;
+                    bool lastCut = p.cutEdge[end];
+                    if (wrap) pts.RemoveAt(pts.Count - 1);   // 終わりの点は polygon[0]（先に掛かる辺の始まりの点）
+                    p.polygon.RemoveRange(run.i0, end - run.i0 + 1); p.cutEdge.RemoveRange(run.i0, end - run.i0 + 1);
+                    p.polygon.InsertRange(run.i0, pts);
+                    var cuts = new List<bool>(); for (int k = 0; k < pts.Count; k++) cuts.Add(wrap || k < pts.Count - 1 || lastCut);
+                    p.cutEdge.InsertRange(run.i0, cuts);
+                }
+                p.runs = null;
+            }
         }
 
         public class Geometry
@@ -491,6 +548,8 @@ namespace KaidoTool.Editor
                 g.cut = true;
                 float W = 0f; foreach (var a in g.approaches) W = Mathf.Max(W, a.half * 2f);
                 var need = new float[n];
+                var lens = new bool[n];   // 次の枝と、同じ 2 つの交差点を結んで最後まで重なったまま
+                var sameEnds = new bool[n];   // 次の枝と、同じ 2 つの交差点を結ぶ
                 for (int i = 0; i < n; i++) need[i] = W;
                 // 鋭角: W の所でもまだ縁どうしが重なる組は、縁が交わる所より先まで切る
                 // （間の島の先端が細いくさびになる角は、切り口はそのままで、島を鼻先まで下げる。NoseBeyondCut）
@@ -505,7 +564,38 @@ namespace KaidoTool.Editor
                     Vector2 w = Q0 - P0;
                     float t = (w.x * v.y - w.y * v.x) / cr, s = (w.x * u.y - w.y * u.x) / cr;
                     float lead = Mathf.Max(margin, NoseLead(Vector2.Angle(u, v) * Mathf.Deg2Rad));
-                    if (t > 0f && s > 0f) { need[i] = Mathf.Max(need[i], t + lead); need[j] = Mathf.Max(need[j], s + lead); }
+                    bool real = false;   // 実際の縁が交わる所が見つかった
+                    // 曲がった枝: 縁を直線とみなした交点と、実際の縁どうしが交わる所は違う（カーブの内側へ出る枝。切り口の先で 2 本の車道が重なり、
+                    // 坂では高さの違う路面が段になる）。実際の縁が交わる所を探して、そこより先まで切る。まっすぐな枝は直線の交点と同じ所なので変わらない
+                    Approach ea = EdgeMember(net, A, C, true), eb = EdgeMember(net, B, C, false);
+                    float maxA = cap[i] + margin, maxB = cap[j] + margin;
+                    for (int st = 0; st < 2; st++)
+                    {
+                        float da = Mathf.Clamp(st == 0 ? t : W, 0f, maxA), db = Mathf.Clamp(st == 0 ? s : W, 0f, maxB);
+                        if (!EdgeCrossing(container, ea, eb, maxA, maxB, ref da, ref db, out float ph)) continue;
+                        float ld = Mathf.Max(margin, NoseLead(ph));
+                        need[i] = Mathf.Max(need[i], da + ld); need[j] = Mathf.Max(need[j], db + ld);
+                        real = true;
+                    }
+                    // 実際の縁の交わる所が見つからないときだけ、縁を直線とみなした交点で決める。曲がって離れていく枝（道なりに分かれる道）は、
+                    // 直線とみなすとほぼ平行で、交点が実際よりずっと先になる（切り口が区間の上限まで飛び、交差点の面が何十 m にもなる）
+                    if (!real && t > 0f && s > 0f)
+                    {
+                        // 接線どうしの交点へ寄せる探し方は、ほぼ平行な縁では範囲の端へ飛んで見つけられない。縁を 1m ごとの折れ線にして交わる所を探す
+                        if (EdgeScan(container, ea, eb, maxA, maxB, out float sa, out float sb2, out float sph, out bool near))
+                        {
+                            float ld = Mathf.Max(margin, NoseLead(sph));
+                            need[i] = Mathf.Max(need[i], sa + ld); need[j] = Mathf.Max(need[j], sb2 + ld);
+                            // 重なったまま切り口まで来る 2 本: 間に島は無い（角の曲線も角の歩道も作らない）。同じ 2 つの交差点を結ぶ 2 本（最後まで離れない）なら、
+                            // 2 本は 1 つの舗装で、両方の交差点の面は外側の縁の切り口の角どうしを結ぶ線で出会う（内側の切り口の角は外形に入れない）
+                            if (near && A.members == null && B.members == null)
+                            {
+                                A.lapNext = true;   // 切り口が決まってから確かめる（下）
+                                sameEnds[i] = FindArm(net, A.arm.spline, !A.arm.end, out var fa) != null && FindArm(net, B.arm.spline, !B.arm.end, out var fb) != null && fa == fb;
+                            }
+                        }
+                        else { need[i] = Mathf.Max(need[i], t + lead); need[j] = Mathf.Max(need[j], s + lead); }
+                    }
                 }
                 for (int i = 0; i < n; i++)
                 {
@@ -523,6 +613,20 @@ namespace KaidoTool.Editor
                     A.endPos = ep * 0.5f; A.endY = ey * 0.5f; A.endPos.y = A.endY;
                     A.endRight = A.right;
                 }
+                // 重なったまま切り口まで来たか: どちらの切り口の角も、相手の車道（縁を切り口の角からまっすぐ延ばした線の内側）の中にある。
+                // 片方の切り口が交わる所より先へ出ていれば（となりの交差点が近くて短い区間と、道幅で切った長い枝の角）、間に島があるので角を作る
+                for (int i = 0; i < n; i++)
+                {
+                    var A = g.approaches[i];
+                    if (!A.lapNext) continue;
+                    var B = g.approaches[(i + 1) % n];
+                    Vector2 oa = XZ(Vector3.Cross(A.endRight, Vector3.up)), ob = XZ(Vector3.Cross(B.endRight, Vector3.up));
+                    Vector2 w = XZ(B.endPos + B.endRight * B.half) - XZ(A.endPos - A.endRight * A.half);   // A の左の切り口の角 → B の右の切り口の角
+                    bool inA = oa.x * w.y - oa.y * w.x < 0f;   // B の角が A の左の縁の右（A の車道の中）
+                    bool inB = ob.x * w.y - ob.y * w.x < 0f;   // A の角が B の右の縁の左（B の車道の中）
+                    if (!(inA && inB)) A.lapNext = false;
+                }
+                for (int i = 0; i < n; i++) lens[i] = g.approaches[i].lapNext && sameEnds[i] && !lens[(i + n - 1) % n];
                 // マテリアルはいちばん広い枝の区間から（土の脇道があっても交差点はアスファルト）
                 Approach widest = g.approaches[0]; foreach (var a in g.approaches) if (a.half > widest.half) widest = a;
                 var face = new Patch { fan = true, center = C, materialSpline = (widest.members != null ? widest.members[0] : widest).arm.spline };
@@ -534,13 +638,15 @@ namespace KaidoTool.Editor
                     var B = g.approaches[(i + 1) % n];
                     // 切り口（上下線の対は 2 本それぞれ。間は分離帯の切れ目の舗装とつながる）
                     var cuts = CutMembers(A);
-                    firstCut[i] = face.polygon.Count; lastCut[i] = face.polygon.Count + cuts.Count * 2 - 1;
+                    firstCut[i] = face.polygon.Count;
                     for (int k = 0; k < cuts.Count; k++)
                     {
                         var Mm = cuts[k];
-                        face.polygon.Add(Mm.endPos + Mm.endRight * Mm.half); face.cutEdge.Add(true);
-                        face.polygon.Add(Mm.endPos - Mm.endRight * Mm.half); face.cutEdge.Add(k + 1 < cuts.Count);
+                        if (!lens[(i + n - 1) % n]) { face.polygon.Add(Mm.endPos + Mm.endRight * Mm.half); face.cutEdge.Add(true); }
+                        if (!lens[i]) { face.polygon.Add(Mm.endPos - Mm.endRight * Mm.half); face.cutEdge.Add(k + 1 < cuts.Count); }
                     }
+                    lastCut[i] = face.polygon.Count - 1;
+                    if (A.lapNext) { A.cornerToNext = new List<Vector3>(); A.cornerDistA = A.trim; A.cornerDistB = B.trim; continue; }
                     // 角の曲線（両端は切り口の角なので除いた中の点）
                     var la = cuts[cuts.Count - 1]; var rb = CutMembers(B)[0];
                     Vector3 p0 = la.endPos - la.endRight * la.half, p3 = rb.endPos + rb.endRight * rb.half;
@@ -552,21 +658,22 @@ namespace KaidoTool.Editor
                     // 曲線でつなぐと、2 つの交差点の角が同じ切り口の角から両側へふくらみ、間に細いくさびの島や舗装の抜けができる（OSM の上下線が別々の交差点に入る所）
                     bool shA = farNode[i] && need[i] > cap[i] + margin, shB = farNode[(i + 1) % n] && need[(i + 1) % n] > cap[(i + 1) % n] + margin;
                     CornerFillet(p0, outA, p3, outB, 0f, false, out Vector2 sx, out float sta, out float stb, out float sphi, out _);
-                    if (sphi > 0.05f && ((shA && sta < -margin) || (shB && stb < -margin)) && !(n == 2 && A.through && B.through))
+                    if (sphi > 0.05f && ((shA && sta < -margin) || (shB && stb < -margin)) && !(A.through && B.through))
                     {
                         float lenA = container.Splines[la.arm.spline].GetLength(), lenB = container.Splines[rb.arm.spline].GetLength();
                         bool okA = sta <= la.trim && sta >= (shA ? -(lenA - la.trim) : 0.05f), okB = stb <= rb.trim && stb >= (shB ? -(lenB - rb.trim) : 0.05f);
                         A.cornerToNext = okA && okB ? new List<Vector3> { new Vector3(sx.x, C.y, sx.y) } : new List<Vector3> { (p0 + p3) * 0.5f };
                     }
                     else
-                        A.cornerToNext = CornerCurve(p0, outA, la.endY, p3, outB, rb.endY, C.y, r, n == 2 && A.through && B.through, island);   // 枝 2 本の道なりの継ぎ目は滑らかに（円で描いた輪の継ぎ目が尖らない）
+                        A.cornerToNext = CornerCurve(p0, outA, la.endY, p3, outB, rb.endY, C.y, r, A.through && B.through, island);   // 道なりの対が隣り合う角（間に脇道が無い側）は、枝の数によらず同じ   // 枝 2 本の道なりの継ぎ目は滑らかに（円で描いた輪の継ぎ目が尖らない）
                     A.cornerDistA = A.trim; A.cornerDistB = B.trim;
                     CornerHeights(A.cornerToNext, p0, la, p3, rb);
                     foreach (var p in A.cornerToNext) { face.polygon.Add(p); face.cutEdge.Add(false); }
-                    if (island && !(n == 2 && A.through && B.through)) NoseBeyondCut(container, A, la, rb, p0, outA, p3, outB, r, face.materialSpline, gores);
+                    if (island && !(A.through && B.through)) NoseBeyondCut(container, A, la, rb, p0, outA, p3, outB, r, face.materialSpline, gores);
                 }
                 MouthPatches(net, g, face, firstCut, lastCut);
                 CleanOutline(face);
+                face.center = FanCenter(face.polygon, C);
                 g.patches.Add(face);
                 g.patches.AddRange(gores);
                 MedianOpenings(g, net, container, C);
@@ -668,6 +775,64 @@ namespace KaidoTool.Editor
             }
         }
 
+        /// <summary>
+        /// 面を扇（中心から外周へ縮めた輪の格子）で張るときの要。外形の全部の辺を内側から見通せる点でないと、輪が折れて面が外形の外へはみ出す
+        /// （曲がった道から分かれる角で、切り口の脇の縁が交差点の点からは裏側に見える）。交差点の点 c から全部の辺が見えればそのまま c。
+        /// 見えない辺があれば、全部の辺が見える範囲（外形の核）の重心。核が無い外形は c のまま。
+        /// </summary>
+        static Vector3 FanCenter(List<Vector3> poly, Vector3 c)
+        {
+            int n = poly.Count;
+            if (n < 3) return c;
+            float area = 0f, minX = float.MaxValue, maxX = float.MinValue, minZ = float.MaxValue, maxZ = float.MinValue;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 p = poly[i], q = poly[(i + 1) % n];
+                area += p.x * q.z - q.x * p.z;
+                minX = Mathf.Min(minX, p.x); maxX = Mathf.Max(maxX, p.x); minZ = Mathf.Min(minZ, p.z); maxZ = Mathf.Max(maxZ, p.z);
+            }
+            if (Mathf.Abs(area) < 1e-4f) return c;
+            float sg = area > 0f ? 1f : -1f;
+            const float Margin = 0.05f;   // 辺の線からこれだけ内側にいれば見えている
+            // 辺 i の内側への距離
+            float Side(int i, Vector2 p)
+            {
+                Vector2 a = XZ(poly[i]), e = XZ(poly[(i + 1) % n]) - a;
+                float l = e.magnitude;
+                return l < 1e-4f ? float.MaxValue : sg * (e.x * (p.y - a.y) - e.y * (p.x - a.x)) / l;
+            }
+            bool seen = true;
+            for (int i = 0; i < n && seen; i++) seen = Side(i, XZ(c)) >= Margin;
+            if (seen) return c;
+            var K = new List<Vector2> { new Vector2(minX, minZ), new Vector2(maxX, minZ), new Vector2(maxX, maxZ), new Vector2(minX, maxZ) };
+            var next = new List<Vector2>();
+            for (int i = 0; i < n && K.Count >= 3; i++)
+            {
+                if ((XZ(poly[(i + 1) % n]) - XZ(poly[i])).sqrMagnitude < 1e-8f) continue;
+                next.Clear();
+                for (int k = 0; k < K.Count; k++)
+                {
+                    Vector2 p = K[k], q = K[(k + 1) % K.Count];
+                    float dp = Side(i, p) - Margin, dq = Side(i, q) - Margin;
+                    if (dp >= 0f) next.Add(p);
+                    if ((dp >= 0f) != (dq >= 0f)) next.Add(Vector2.Lerp(p, q, dp / (dp - dq)));
+                }
+                K.Clear(); K.AddRange(next);
+            }
+            if (K.Count < 3) return c;
+            // 核の重心（面積の重み）
+            float ka = 0f; Vector2 kc = Vector2.zero;
+            for (int k = 0; k < K.Count; k++)
+            {
+                Vector2 p = K[k], q = K[(k + 1) % K.Count];
+                float w = p.x * q.y - q.x * p.y;
+                ka += w; kc += (p + q) * w;
+            }
+            if (Mathf.Abs(ka) < 1e-6f) return c;
+            kc /= 3f * ka;
+            return new Vector3(kc.x, c.y, kc.y);
+        }
+
         /// <summary>切り口を持つ枝（上下線の対なら 2 本を、交差点から外を見て右から順に。それ以外は自分 1 本）。</summary>
         static List<Approach> CutMembers(Approach A)
         {
@@ -682,6 +847,12 @@ namespace KaidoTool.Editor
         /// 直進側（向かい合う縁）ならほぼまっすぐ、直角の角なら隅切りの弧に近い形になる。返すのは両端を除いた中の点。
         /// 高さは両端の高さと交差点の中心の高さを 2 次でつなぐ（直進側で中心の脇を通る所は中心の高さに近づく）。
         /// </summary>
+        /// <summary>
+        /// 切り口から切り口へつなぐ 3 次曲線の、接線の長さ（両端の間の距離に掛ける）。交差点の面の縁（CornerCurve）と、その上に引く線（KaidoGenerator.Connector）で同じ値を使う。
+        /// 違う値にすると、カーブの途中の継ぎ目で線が面の縁から外れて浮く。枝 2 本の道なりの継ぎ目は円弧に近い長さ。
+        /// </summary>
+        public static float CurveHandle(bool seam) => seam ? 0.34f : 0.45f;
+
         static List<Vector3> CornerCurve(Vector3 p0, Vector3 outA, float y0, Vector3 p3, Vector3 outB, float y3, float yC, float radius, bool smooth = false, bool island = false)
         {
             // 2 本の縁を切り口から交差点の側へ延ばした直線が交わるなら、その角 X に半径 radius の隅切りの弧（切り口から弧までは縁の直線のまま）。
@@ -720,7 +891,7 @@ namespace KaidoTool.Editor
             const int Steps = 8;
             var res = new List<Vector3>();
             Vector2 a = XZ(p0), d = XZ(p3);
-            float k = Vector2.Distance(a, d) * (smooth ? 0.34f : 0.45f);   // 継ぎ目は円弧に近い接線の長さ
+            float k = Vector2.Distance(a, d) * CurveHandle(smooth);
             Vector2 b = a - XZ(outA).normalized * k, c = d - XZ(outB).normalized * k;
             for (int i = 1; i < Steps; i++)
             {
@@ -763,58 +934,214 @@ namespace KaidoTool.Editor
         {
             bool fil = CornerFillet(p0, outA, p3, outB, radius, true, out Vector2 X, out float ta, out float tb, out float phi, out float fa);
             if (phi <= 0.05f || la.trim - ta <= 0f || rb.trim - tb <= 0f) return;   // 縁が交差点の中心より先で交わる角だけ
-            float tn = Mathf.Tan(phi * 0.5f);
             float floor = NoseFloor(phi);
-            if (floor <= 0f || (fil && fa * tn >= floor - 1e-3f)) return;
-            float fN = Mathf.Max(Mathf.Max(ta, tb), NoseLead(phi)), rN = fN * tn;
-            Vector2 ua = XZ(outA).normalized, ub = XZ(outB).normalized;
-            Vector2 T1 = X + ua * fN, T2 = X + ub * fN, O = X + (ua + ub).normalized * (rN / Mathf.Sin(phi * 0.5f));
+            if (floor <= 0f || (fil && fa * Mathf.Tan(phi * 0.5f) >= floor - 1e-3f)) return;
+            float fN = Mathf.Max(Mathf.Max(ta, tb), NoseLead(phi));
             float dA = la.trim + (fN - ta), dB = rb.trim + (fN - tb);
-            // 枝 M の、交差点から d の所の縁の点（left: 枝の向きに対して左の縁）。車道の帯の縁と同じ所・高さ
-            Vector3 Edge(Approach M, bool left, float d)
+            // 接点は実際の縁の上で決める。縁を切り口の向きの直線とみなした接点は、曲がった枝では実際の縁から離れる（弧の端が縁に載らず、角の歩道がかぎ形に折れる）。
+            // 今の接点の所の接線どうしで X・開き・接点までの長さを求め直し、接点をそこへ寄せるのを繰り返すと、2 本の実際の縁に接する弧になる
+            // （まっすぐな枝は 1 回目で動かない）。接点はどちらの切り口よりも先、半径は NoseFloor 以上のまま
+            float lenA = container.Splines[la.arm.spline].GetLength(), lenB = container.Splines[rb.arm.spline].GetLength();
+            Vector3 E1, E2; Vector2 ua, ub; float a, b, ea, eb;
+            for (int it = 0; ; it++)
             {
-                var sp = container.Splines[M.arm.spline]; float len = sp.GetLength();
-                float tt = sp.ConvertIndexUnit(Mathf.Clamp(M.arm.end ? len - d : d, 0f, len), PathIndexUnit.Distance, PathIndexUnit.Normalized);
-                sp.Evaluate(tt, out float3 pos, out float3 tan, out float3 up);
-                Vector3 f = ((Vector3)tan).normalized; if (M.arm.end) f = -f;
-                Vector3 rt = Vector3.Cross((Vector3)up, f).normalized;   // 車道の帯と同じ横向き（傾けた道は縁の高さも傾く）
-                if (rt.sqrMagnitude < 1e-6f) { Vector3 fh = f; fh.y = 0f; rt = Vector3.Cross(Vector3.up, fh.normalized); }
-                return (Vector3)pos + (left ? -rt : rt) * M.half;
+                EdgeAt(container, la, true, dA, out E1, out ua, out ea);
+                EdgeAt(container, rb, false, dB, out E2, out ub, out eb);
+                float cr = ua.x * ub.y - ua.y * ub.x;
+                if (Mathf.Abs(cr) <= 0.05f) return;   // 接点の所で縁が平行: 鼻先の弧は作れない（面の角の曲線のまま）
+                Vector2 w = XZ(E2) - XZ(E1);
+                a = (w.x * ub.y - w.y * ub.x) / -cr; b = (w.x * ua.y - w.y * ua.x) / -cr;   // X = E1 - ua*a = E2 - ub*b
+                X = XZ(E1) - ua * a;
+                phi = Vector2.Angle(ua, ub) * Mathf.Deg2Rad;
+                if (phi <= 0.05f) return;
+                ea = Mathf.Max(ea, 0.25f); eb = Mathf.Max(eb, 0.25f);
+                // 切り口は、今の接線の上では X から a - (dA - trim) * ea の所
+                float f = Mathf.Max(Mathf.Max(a - (dA - la.trim) * ea, b - (dB - rb.trim) * eb), floor / Mathf.Tan(phi * 0.5f));
+                if (it >= 16 || (Mathf.Abs(f - a) < 1e-3f && Mathf.Abs(f - b) < 1e-3f)) break;
+                float nA = Mathf.Clamp(dA + (f - a) / ea, la.trim, lenA), nB = Mathf.Clamp(dB + (f - b) / eb, rb.trim, lenB);
+                if (Mathf.Abs(nA - dA) < 1e-4f && Mathf.Abs(nB - dB) < 1e-4f) break;   // 区間の端で止まった
+                dA = nA; dB = nB;
             }
-            Vector3 E1 = Edge(la, true, dA), E2 = Edge(rb, false, dB);
-            Vector2 e1 = T1 - O, e2 = T2 - O;
-            float ang = Vector2.SignedAngle(e1, e2);
+            if (a <= 0.02f || b <= 0.02f) return;   // 接点が縁の交点より手前（縁が開いていない）
+            float half = phi * 0.5f;
+            Vector2 O = X + (ua + ub).normalized * ((a + b) * 0.5f / Mathf.Cos(half));
+            Vector3 Edge(Approach M, bool left, float d) { EdgeAt(container, M, left, d, out Vector3 q, out _, out _); return q; }
+            Vector2 e1 = XZ(E1) - O, e2 = XZ(E2) - O;
+            float ang = Vector2.SignedAngle(e1, e2), r1 = e1.magnitude, r2 = e2.magnitude;
+            if (r1 < 1e-3f || r2 < 1e-3f) return;
             int steps = Mathf.Max(3, Mathf.CeilToInt(Mathf.Abs(ang) / 12f));
             var arc = new List<Vector3>();
             // 高さは 2 本の縁の、その点を縁に直角に写した所の高さを、縁からの距離の逆の比で混ぜる（縁の近くは車道と同じ高さ）
             Vector2 na = new Vector2(-ua.y, ua.x), nb = new Vector2(-ub.y, ub.x);
             for (int q = 0; q <= steps; q++)
             {
-                Vector2 p = O + Rotate(e1, ang * q / steps), v = p - X;
+                // 両端は実際の縁の点そのもの（繰り返しが収まり切らなくても縁から離れない）
+                Vector2 p = O + Rotate(e1 / r1, ang * q / steps) * Mathf.Lerp(r1, r2, (float)q / steps), v = p - X;
                 float sa = Mathf.Abs(Vector2.Dot(v, na)), sb = Mathf.Abs(Vector2.Dot(v, nb));
-                float ha = Edge(la, true, la.trim - ta + Vector2.Dot(v, ua)).y, hb = Edge(rb, false, rb.trim - tb + Vector2.Dot(v, ub)).y;
+                float ha = Edge(la, true, dA + (Vector2.Dot(v, ua) - a) / ea).y, hb = Edge(rb, false, dB + (Vector2.Dot(v, ub) - b) / eb).y;
                 arc.Add(new Vector3(p.x, sa + sb > 1e-4f ? Mathf.Lerp(ha, hb, sa / (sa + sb)) : ha, p.y));
             }
             arc[0] = E1; arc[steps] = E2;   // 両端は車道の縁の上
             // 隙間の面: p0 →（A の縁）→ 鼻先の弧 →（B の縁）→ p3 → 面の角の曲線を戻って p0。縁と面との境は側面なし、鼻先の弧の下だけ側面。
-            // 縁が切り口より先で交わる（切り口が区間の長さで止まった）ときは、X → 鼻先の弧 → X（X より手前は 2 本の車道が重なって覆っている）
+            // 縁が切り口より先で交わる（切り口が区間の長さで止まった）ときは、X → 鼻先の弧 → X（X より手前は 2 本の車道が重なって覆っている）。
+            // 縁に沿う辺は実際の縁の点を通す（曲がった枝で弦にすると、車道の縁との間に細い隙間・重なりができる）
             var pts = new List<Vector3>(); var cut = new List<bool>();
             void Put(Vector3 p, bool c)
             {
                 if (pts.Count > 0 && (XZ(p) - XZ(pts[pts.Count - 1])).sqrMagnitude < 4e-4f) { cut[cut.Count - 1] = c; return; }
                 pts.Add(p); cut.Add(c);
             }
-            Vector3 X3 = new Vector3(X.x, (Edge(la, true, la.trim - ta).y + Edge(rb, false, rb.trim - tb).y) * 0.5f, X.y);
+            void Along(Approach M, bool left, float d0, float d1, Vector3 from, Vector3 to)
+            {
+                int n = Mathf.CeilToInt(Mathf.Abs(d1 - d0));
+                Vector2 f2 = XZ(from), ch = XZ(to) - f2; float cl = ch.magnitude;
+                for (int k = 1; k < n; k++)
+                {
+                    Vector3 q = Edge(M, left, Mathf.Lerp(d0, d1, (float)k / n));
+                    Vector2 qv = XZ(q) - f2;
+                    if (cl > 1e-4f && Mathf.Abs(qv.x * ch.y - qv.y * ch.x) / cl < 0.005f) continue;   // 弦の上（まっすぐな縁）
+                    Put(q, true);
+                }
+            }
+            float xA = dA - a / ea, xB = dB - b / eb;   // 縁が交わる所の距離
+            if (!fil) EdgeCrossing(container, la, rb, lenA, lenB, ref xA, ref xB, out _);
+            Vector3 X3 = !fil ? (Edge(la, true, xA) + Edge(rb, false, xB)) * 0.5f : default;
+            // 縁に沿う 2 本の辺は、帯ができてから実際の縁の折れ線に載せ直す（SnapEdgeRuns）。ここで置く点は帯の無いときの仮の点
+            float Along0(Approach M, float dd) => M.arm.end ? container.Splines[M.arm.spline].GetLength() - dd : dd;   // 交差点からの距離 → 区間の始点からの距離
+            var runs = new List<EdgeRun>();
             Put(fil ? p0 : X3, true);
-            for (int q = 0; q < arc.Count; q++) Put(arc[q], q == arc.Count - 1);
+            int ra0 = pts.Count - 1;
+            Along(la, true, fil ? la.trim : xA, dA, fil ? p0 : X3, E1);
+            int ra1 = -1, rb0 = -1;
+            for (int q = 0; q < arc.Count; q++) { Put(arc[q], q == arc.Count - 1); if (q == 0) ra1 = pts.Count - 1; }
+            rb0 = pts.Count - 1;
+            Along(rb, false, dB, fil ? rb.trim : xB, E2, fil ? p3 : X3);
+            int rb1 = -1;
             if (fil)
             {
                 Put(p3, true);
+                rb1 = pts.Count - 1;
                 for (int k = A.cornerToNext.Count - 1; k >= 0; k--) Put(A.cornerToNext[k], true);
             }
-            if (pts.Count > 1 && (XZ(pts[0]) - XZ(pts[pts.Count - 1])).sqrMagnitude < 4e-4f) { pts.RemoveAt(pts.Count - 1); cut.RemoveAt(cut.Count - 1); }
-            if (pts.Count >= 3) gores.Add(new Patch { polygon = pts, cutEdge = cut, materialSpline = matSpline });
+            if (pts.Count > 1 && (XZ(pts[0]) - XZ(pts[pts.Count - 1])).sqrMagnitude < 4e-4f && pts.Count - 1 != rb1 && pts.Count - 1 != rb0) { pts.RemoveAt(pts.Count - 1); cut.RemoveAt(cut.Count - 1); }
+            if (!fil) rb1 = pts.Count;   // 終わりは外形の最初の点（X）
+            if (ra1 > ra0) runs.Add(new EdgeRun { spline = la.arm.spline, side = la.arm.end ? 1 : -1, i0 = ra0, i1 = ra1, d0 = Along0(la, fil ? la.trim : xA), d1 = Along0(la, dA), sync = arc, syncAt = 0 });
+            if (rb1 > rb0 && rb0 >= ra1) runs.Add(new EdgeRun { spline = rb.arm.spline, side = rb.arm.end ? -1 : 1, i0 = rb0, i1 = rb1, d0 = Along0(rb, dB), d1 = Along0(rb, fil ? rb.trim : xB), sync = arc, syncAt = arc.Count - 1, syncStart = true });
+            if (pts.Count >= 3) gores.Add(new Patch { polygon = pts, cutEdge = cut, materialSpline = matSpline, runs = runs });
             A.cornerToNext = arc; A.cornerDistA = dA; A.cornerDistB = dB;
+        }
+
+        /// <summary>
+        /// 枝 M の、交差点から d の所の車道の縁（left: 枝の向き＝交差点から外へ、に対して左）。p: 縁の点（車道の帯の縁と同じ所・高さ）、
+        /// dir: 縁が交差点から離れる向き（水平）、speed: 中心線を 1m 進む間に縁が進む長さ（カーブの内側の縁は 1 より小さい）。
+        /// </summary>
+        static void EdgeAt(SplineContainer container, Approach M, bool left, float d, out Vector3 p, out Vector2 dir, out float speed)
+        {
+            var sp = container.Splines[M.arm.spline]; float len = sp.GetLength();
+            Vector3 At(float dd, out Vector3 f)
+            {
+                float tt = sp.ConvertIndexUnit(Mathf.Clamp(M.arm.end ? len - dd : dd, 0f, len), PathIndexUnit.Distance, PathIndexUnit.Normalized);
+                sp.Evaluate(tt, out float3 pos, out float3 tan, out _);
+                f = ((Vector3)tan).normalized; if (M.arm.end) f = -f;
+                Vector3 rt = Vector3.Cross(Vector3.up, f).normalized;   // 車道の帯と同じ水平の断面（KaidoMeshBuilder.Evaluate。スプラインの up は使わない）
+                if (rt.sqrMagnitude < 1e-6f) rt = Vector3.right;
+                return (Vector3)pos + (left ? -rt : rt) * M.half;
+            }
+            d = Mathf.Clamp(d, 0f, len);
+            p = At(d, out Vector3 fw);
+            float d0 = Mathf.Max(0f, d - 0.25f), d1 = Mathf.Min(len, d + 0.25f);
+            Vector2 e = d1 - d0 > 1e-3f ? XZ(At(d1, out _)) - XZ(At(d0, out _)) : Vector2.zero;
+            if (e.sqrMagnitude > 1e-8f) { dir = e.normalized; speed = e.magnitude / (d1 - d0); }
+            else { dir = XZ(fw).normalized; speed = 1f; }
+        }
+
+        /// <summary>
+        /// 枝 la の左縁と枝 rb の右縁（実際の縁）が交わる所の、交差点からの距離（dA, dB）と、そこでの縁の開き phi（ラジアン）。
+        /// 渡した (dA, dB) から始めて、その所の接線どうしの交点へ寄せるのを繰り返す。[0, maxA] × [0, maxB] の中で交わらなければ false（dA, dB は不定）。
+        /// </summary>
+        static bool EdgeCrossing(SplineContainer container, Approach la, Approach rb, float maxA, float maxB, ref float dA, ref float dB, out float phi)
+        {
+            phi = 0f;
+            for (int it = 0; it < 24; it++)
+            {
+                EdgeAt(container, la, true, dA, out Vector3 pa, out Vector2 ua, out float ea);
+                EdgeAt(container, rb, false, dB, out Vector3 pb, out Vector2 ub, out float eb);
+                float cr = ua.x * ub.y - ua.y * ub.x;
+                if (Mathf.Abs(cr) <= 0.05f) return false;
+                Vector2 w = XZ(pb) - XZ(pa);
+                float a = (w.x * ub.y - w.y * ub.x) / cr, b = (w.x * ua.y - w.y * ua.x) / cr;   // pa + ua*a = pb + ub*b
+                if (Mathf.Abs(a) < 1e-3f && Mathf.Abs(b) < 1e-3f) { phi = Vector2.Angle(ua, ub) * Mathf.Deg2Rad; return true; }
+                float nA = Mathf.Clamp(dA + a / Mathf.Max(ea, 0.25f), 0f, maxA), nB = Mathf.Clamp(dB + b / Mathf.Max(eb, 0.25f), 0f, maxB);
+                if (Mathf.Abs(nA - dA) < 1e-4f && Mathf.Abs(nB - dB) < 1e-4f) return false;   // 範囲の端で止まった
+                dA = nA; dB = nB;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// EdgeCrossing と同じ交わる所を、2 本の縁を 1m ごとの折れ線にして探す（いちばん交差点に近い所）。見つけたら EdgeCrossing で詰める。
+        /// near: 範囲の中では交わらず、重なったまま範囲の端に来た（返すのは、その端と相手の縁のいちばん近い所）。
+        /// </summary>
+        static bool EdgeScan(SplineContainer container, Approach la, Approach rb, float maxA, float maxB, out float dA, out float dB, out float phi, out bool near)
+        {
+            dA = dB = phi = 0f; near = false;
+            int na = Mathf.Max(1, Mathf.CeilToInt(maxA)), nb = Mathf.Max(1, Mathf.CeilToInt(maxB));
+            var pa = new Vector2[na + 1]; var pb = new Vector2[nb + 1];
+            for (int k = 0; k <= na; k++) { EdgeAt(container, la, true, maxA * k / na, out Vector3 q, out _, out _); pa[k] = XZ(q); }
+            for (int k = 0; k <= nb; k++) { EdgeAt(container, rb, false, maxB * k / nb, out Vector3 q, out _, out _); pb[k] = XZ(q); }
+            for (int i = 0; i < na; i++)
+                for (int j = 0; j < nb; j++)
+                {
+                    Vector2 u = pa[i + 1] - pa[i], v = pb[j + 1] - pb[j], w = pb[j] - pa[i];
+                    float cr = u.x * v.y - u.y * v.x;
+                    if (Mathf.Abs(cr) < 1e-9f) continue;
+                    float ta = (w.x * v.y - w.y * v.x) / cr, tb = (w.x * u.y - w.y * u.x) / cr;
+                    if (ta < 0f || ta > 1f || tb < 0f || tb > 1f) continue;
+                    dA = maxA * (i + ta) / na; dB = maxB * (j + tb) / nb;
+                    float ra = dA, rb2 = dB;
+                    if (EdgeCrossing(container, la, rb, maxA, maxB, ref ra, ref rb2, out phi) && Mathf.Abs(ra - dA) < 2f && Mathf.Abs(rb2 - dB) < 2f) { dA = ra; dB = rb2; return true; }
+                    EdgeAt(container, la, true, dA, out _, out Vector2 da, out _);
+                    EdgeAt(container, rb, false, dB, out _, out Vector2 db, out _);
+                    phi = Vector2.Angle(da, db) * Mathf.Deg2Rad;
+                    return true;
+                }
+            // 範囲の中では交わらない: 短い方の枝が、まだ相手の縁のそば（道幅より近く）で範囲の端に来たなら、交わる所はそのすぐ先。
+            // その端と、相手の縁のいちばん近い所で決める（直線とみなした交点まで相手を切らない）
+            float best = float.MaxValue, dA2 = 0f, dB2 = 0f;
+            void Near(Vector2 end, Vector2[] line, float max, bool endIsA, float endD)
+            {
+                int n = line.Length - 1;
+                for (int k = 0; k < n; k++)
+                {
+                    Vector2 e = line[k + 1] - line[k];
+                    float tt = e.sqrMagnitude > 1e-10f ? Mathf.Clamp01(Vector2.Dot(end - line[k], e) / e.sqrMagnitude) : 0f;
+                    float d = (line[k] + e * tt - end).magnitude, at = max * (k + tt) / n;
+                    if (d >= best || at > max - 0.5f) continue;
+                    best = d;
+                    if (endIsA) { dA2 = endD; dB2 = at; } else { dA2 = at; dB2 = endD; }
+                }
+            }
+            Near(pa[na], pb, maxB, true, maxA);
+            Near(pb[nb], pa, maxA, false, maxB);
+            if (best > Mathf.Min(la.half, rb.half) * 2f) return false;
+            dA = dA2; dB = dB2; near = true;
+            EdgeAt(container, la, true, dA, out _, out Vector2 ea2, out _);
+            EdgeAt(container, rb, false, dB, out _, out Vector2 eb2, out _);
+            phi = Vector2.Angle(ea2, eb2) * Mathf.Deg2Rad;
+            return true;
+        }
+
+        /// <summary>枝 A の縁（left: 枝の向きに対して左）を持つ枝。上下線の対をまとめた枝なら、その側の 1 本。</summary>
+        static Approach EdgeMember(KaidoNetwork net, Approach A, Vector3 C, bool left)
+        {
+            if (A.members == null) return A;
+            Approach best = null; float bv = 0f;
+            foreach (var M in A.members)
+            {
+                float v = Vector3.Dot(KnotPosition(net, M.arm.spline, M.arm.end) - C, A.right) * (left ? -1f : 1f);
+                if (best == null || v > bv) { best = M; bv = v; }
+            }
+            return best;
         }
 
         /// <summary>
@@ -1005,6 +1332,25 @@ namespace KaidoTool.Editor
                 int steps = Mathf.Max(1, Mathf.CeilToInt((far - near) / 1.5f));
                 for (int k = 0; k <= steps; k++) { patch.polygon.Add(InnerEdge(M, N, container, Mathf.Lerp(near, far, k / (float)steps))); patch.cutEdge.Add(true); }
                 for (int k = steps; k >= 0; k--) { patch.polygon.Add(InnerEdge(N, M, container, Mathf.Lerp(near, far, k / (float)steps))); patch.cutEdge.Add(true); }
+                // 2 本の内側の縁に沿う辺は、帯ができてから実際の縁の折れ線に載せ直す（SnapEdgeRuns）
+                {
+                    float Along0(Approach X, float dd) { float len = container.Splines[X.arm.spline].GetLength(); return Mathf.Clamp(X.arm.end ? len - dd : dd, 0f, len); }
+                    int InnerSide(Approach X, Approach O)
+                    {
+                        // 区間の向きに対して、相手 O のある側（-1 左 / +1 右）
+                        var sp = container.Splines[X.arm.spline];
+                        float t = sp.ConvertIndexUnit(Along0(X, (near + far) * 0.5f), PathIndexUnit.Distance, PathIndexUnit.Normalized);
+                        sp.Evaluate(t, out float3 p3, out float3 t3, out _);
+                        Vector3 f = (Vector3)t3; f.y = 0f;
+                        Vector3 toO = InnerEdge(O, X, container, (near + far) * 0.5f) - (Vector3)p3; toO.y = 0f;
+                        return Vector3.Dot(Vector3.Cross(Vector3.up, f), toO) >= 0f ? 1 : -1;
+                    }
+                    patch.runs = new List<EdgeRun>
+                    {
+                        new EdgeRun { spline = M.arm.spline, side = InnerSide(M, N), i0 = 0, i1 = steps, d0 = Along0(M, near), d1 = Along0(M, far) },
+                        new EdgeRun { spline = N.arm.spline, side = InnerSide(N, M), i0 = steps + 1, i1 = 2 * steps + 1, d0 = Along0(N, far), d1 = Along0(N, near) },
+                    };
+                }
                 Center(patch);
                 g.patches.Add(patch);
                 g.medians.Add(new MedianOpening

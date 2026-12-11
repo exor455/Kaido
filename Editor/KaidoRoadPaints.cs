@@ -9,6 +9,7 @@ namespace KaidoTool.Editor
     /// 路面の塗り（KaidoNetwork.roadPaints）の編集。「区間・種類（・左右）ごとに、その範囲を何で塗るか」の情報。
     /// なぞる＝塗る（重なる既存の塗りは重なる所だけ切り取って上書き）、消す＝その範囲の塗りを外して区間の設定（元の線）に戻す。
     /// 同じ値で重なる・つながる塗りは 1 本にまとめる。橋（PaintTarget.Bridge）は区間の bridges に足す・外す。
+    /// 「テレインを合わせない」（PaintTarget.NoTerrain）は値を持たない範囲だけの塗り（KaidoTerrainTool が見る）。
     /// </summary>
     public static class KaidoRoadPaints
     {
@@ -32,6 +33,7 @@ namespace KaidoTool.Editor
             if (net == null || p == null) return;
             Order(p);
             if (!UsesSide(p.target)) p.left = false;
+            if (p.target == PaintTarget.NoTerrain) { p.kind = 0; p.size = 0f; }
             if ((p.to - p.from) * Len(net, p.spline) < MinLen) return;
             if (p.target == PaintTarget.Bridge) { var seg = net.Segment(p.spline); if (seg != null) KaidoGradeSep.AddBridge(seg, p.from, p.to); return; }
             Subtract(net, p.spline, p.left, p.from, p.to, p.target);

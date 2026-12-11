@@ -375,7 +375,7 @@ namespace KaidoTool
         public List<SideLine> sideLines = new List<SideLine>();
 
         /// <summary>路面の塗りで書き換える物。</summary>
-        public enum PaintTarget { CenterLine, LaneLine, EdgeLine, CenterPole, Bridge }   // Bridge は roadPaints に入らず、区間の bridges を書き換える
+        public enum PaintTarget { CenterLine, LaneLine, EdgeLine, CenterPole, Bridge, NoTerrain }   // Bridge は roadPaints に入らず、区間の bridges を書き換える。NoTerrain は「テレインを道に合わせる」をかけない範囲
 
         /// <summary>
         /// 路面の塗り（道具「路面」）: 区間 spline の [from, to]（割合）で、target の線の種類を kind に書き換える（ポールは置く）。
